@@ -1,0 +1,21 @@
+[package]
+name = "indexer-bench"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+alloy.workspace = true
+anyhow.workspace = true
+axum = { version = "0.8", default-features = false, features = ["http1", "tokio"] }
+clap = { workspace = true, features = ["env"] }
+indexer-core.workspace = true
+indexer-evm.workspace = true
+indexer-postgres.workspace = true
+serde_json.workspace = true
+sqlx.workspace = true
+tokio = { workspace = true, features = ["net"] }
