@@ -1,0 +1,40 @@
+# ${NAME} is replaced by the environment variable NAME.
+
+# Progress is stored under this name.
+name: usdc_transfers
+
+source:
+  type: evm
+  chain_id: 1
+  rpc_url: ${ETH_RPC_URL}
+  start_block: 20000000
+  # Leave out to keep following the chain.
+  end_block: 20000099
+  # finalized | safe | latest | number of confirmations
+  # Anything but finalized is rolled back automatically after a reorg.
+  finality: finalized
+  # Detect logs that the node leaves out without an error:
+  # none | bloom (reads every header) | receipts (full proof, heavy)
+  verify: bloom
+  max_concurrent_requests: 8
+  # Headers per HTTP request, lowered automatically if the node refuses it.
+  # 1 turns batching off.
+  max_header_batch: 100
+
+processor:
+  type: erc20_transfer
+  contract: "0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48"
+
+sink:
+  type: postgres
+  url: ${DATABASE_URL}
+  table: usdc_transfers
+
+engine:
+  # Finalized blocks per eth_getLogs request and per commit. This is only the
+  # start: the engine adapts to what the node accepts, up to max_batch_size.
+  # Set both to the same number for a fixed size.
+  batch_size: 100
+  max_batch_size: 2000
+  # Requests for this many batches run at the same time.
+  concurrency: 4
