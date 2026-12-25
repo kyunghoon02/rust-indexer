@@ -59,3 +59,20 @@ Source ×N  →  순서 복원  →  연결 확인  →  Processor  →  Sink
 
 - **블록 안의 일부 로그만 빠진 경우**: `bloom`으로는 감지하지 못합니다. `receipts`를 쓰세요.
 - **수집과 적재의 동시 진행**: 커밋하는 동안에는 새 요청을 보내지 않습니다. 로그가 많은 컨트랙트에서는 이 부분이 다음 병목입니다.
+
+## 테스트
+
+```powershell
+cargo test --workspace
+```
+
+PostgreSQL과, Anvil에서 실제 reorg를 일으키는 테스트까지 포함하려면:
+
+```powershell
+docker compose --profile test up -d --wait
+$env:TEST_DATABASE_URL = "postgres://indexer:indexer@127.0.0.1:5433/indexer"
+$env:TEST_ANVIL_URL = "http://127.0.0.1:8546"
+cargo test --workspace -- --include-ignored
+```
+
+`crates/core/tests/engine.rs`의 chaos 테스트는 reorg, 프로세스 종료, 요청 실패를 무작위로 섞은 시나리오 1,000개에서 최종 결과가 정식 체인과 같은지 확인합니다. 실패하면 출력된 시드로 그대로 재현할 수 있습니다.
