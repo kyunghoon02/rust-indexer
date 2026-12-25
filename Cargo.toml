@@ -9,8 +9,11 @@ rust-version = "1.94.1"
 publish = false
 
 [workspace.dependencies]
+indexer-core = { path = "crates/core" }
+
 async-trait = "0.1"
 futures = "0.3"
+sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio", "postgres", "tls-rustls"] }
 thiserror = "2"
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "signal", "time"] }
 tokio-util = "0.7"

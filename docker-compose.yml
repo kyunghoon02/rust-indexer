@@ -1,0 +1,28 @@
+services:
+  postgres:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_USER: indexer
+      POSTGRES_PASSWORD: indexer
+      POSTGRES_DB: indexer
+    ports:
+      - "127.0.0.1:5433:5432"
+    volumes:
+      - postgres:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U indexer -h 127.0.0.1"]
+      interval: 1s
+      timeout: 3s
+      retries: 60
+
+  # Local chain on which the tests cause real reorgs.
+  anvil:
+    image: ghcr.io/foundry-rs/foundry:stable
+    profiles: [test]
+    # The finalized block is two epochs behind the latest one.
+    entrypoint: ["anvil", "--host", "0.0.0.0", "--slots-in-an-epoch", "4"]
+    ports:
+      - "127.0.0.1:8546:8545"
+
+volumes:
+  postgres:
