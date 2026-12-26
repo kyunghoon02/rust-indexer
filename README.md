@@ -49,6 +49,27 @@ processor:
 
 ## 구조
 
+```mermaid
+flowchart LR
+    rpc["RPC 노드"]
+    subgraph indexer["인덱서"]
+        a["인스턴스 1"]
+        b["인스턴스 2"]
+    end
+    db[("PostgreSQL")]
+    app["백엔드, 분석 도구 등"]
+
+    a -- "JSON-RPC" --> rpc
+    b --> rpc
+    a -- "이벤트, 진행 상황" --> db
+    b --> db
+    app -- "SQL" --> db
+```
+
+인스턴스끼리는 직접 통신하지 않는다. 누가 어느 블록을 맡았는지도 PostgreSQL에 저장한다.
+
+### 크레이트
+
 ```
 crates/
   core       인덱싱 엔진 (체인, DB와 무관)
@@ -60,13 +81,79 @@ crates/
 
 여러 블록 범위를 동시에 받아온 뒤 순서를 맞추고, parent hash가 이어지는지 확인한 다음 저장한다. finalized 블록은 묶어서 커밋하고, 아직 바뀔 수 있는 블록은 하나씩 커밋한다.
 
+### 컴포넌트
+
+```mermaid
+flowchart TB
+    cli["cli"]
+    engine["Engine"]
+    source["EvmSource"]
+    events["EvmEvents"]
+    shared["SharedPostgres"]
+    sink["PostgresSink"]
+    rpc["RPC 노드"]
+    db[("PostgreSQL")]
+
+    cli --> engine
+    engine -- "Source" --> source
+    engine -- "Processor" --> events
+    engine -- "Sink" --> sink
+    engine -- "Coordinator" --> shared
+    shared --> sink
+    source --> rpc
+    shared --> db
+    sink --> db
+```
+
+화살표에 적힌 `Source`, `Processor`, `Sink`, `Coordinator`는 `core`에 정의한 트레이트다. `Engine`은 이 트레이트만 사용하므로, 다른 체인이나 DB를 지원할 때는 해당 트레이트를 새로 구현하면 된다. `SharedPostgres`는 `cluster`를 설정했을 때만 쓴다.
+
+## 여러 인스턴스로 실행
+
+설정에 `cluster`를 추가하고, 같은 설정 파일로 원하는 만큼 실행하면 된다. 조율은 PostgreSQL로 하기 때문에 따로 띄울 서버는 없다.
+
+```yaml
+cluster:
+  segment_size: 50000   # 한 인스턴스가 한 번에 맡는 블록 수
+  lease_seconds: 30     # 이 시간 동안 응답이 없으면 다른 인스턴스가 이어받음
+```
+
+finalized 블록은 구간으로 나눠서 동시에 처리한다. 앞 구간이 모두 끝나면 parent hash가 이어지는지 확인하고 합친다. 남은 블록이 `segment_size`보다 적으면 한 인스턴스만 최신 블록을 따라가고, 나머지는 대기한다.
+
+인스턴스가 죽으면 다른 인스턴스가 마지막 커밋 다음부터 이어받는다. 작업을 배정할 때마다 새 토큰을 발급하고 커밋할 때 이 토큰을 확인하므로, 죽은 줄 알았던 인스턴스가 뒤늦게 돌아와도 중복 저장되지 않는다.
+
+```mermaid
+sequenceDiagram
+    participant A as 인스턴스 A
+    participant DB as PostgreSQL
+    participant B as 인스턴스 B
+
+    A->>DB: 작업 요청
+    DB-->>A: 블록 1~1000, 토큰 a
+    A->>DB: 1~400 커밋 (토큰 a)
+    Note over A: 멈춤
+    Note over DB: lease 만료
+    B->>DB: 작업 요청
+    DB-->>B: 블록 1~1000, 토큰 b
+    B->>DB: 진행 상황 조회
+    DB-->>B: 400까지 저장됨
+    B->>DB: 401~800 커밋 (토큰 b)
+    Note over A: 재개
+    A->>DB: 401~800 커밋 (토큰 a)
+    DB-->>A: 거부 (토큰 불일치)
+    B->>DB: 801~1000 커밋 (토큰 b)
+```
+
+RPC 요청 한도가 병목이면 인스턴스마다 다른 RPC를 써야 빨라진다. 같은 RPC를 쓰면 한도를 나눠 쓸 뿐이다.
+
+과거 블록을 나눠 받는 동안에는 테이블에 아직 비어 있는 구간이 있을 수 있다. 빠짐없이 저장된 마지막 블록은 `_indexer_streams`의 `block_number`에서 확인할 수 있다.
+
 ## 장애 처리
 
 ### 비정상 종료
 
 데이터와 마지막으로 처리한 블록 번호를 같은 트랜잭션에 저장한다. 둘 중 하나만 저장되는 경우가 없어서 언제 죽어도 다시 실행하면 이어진다.
 
-같은 인덱서를 실수로 두 개 띄우면, 커밋할 때 DB에 저장된 블록 번호가 예상과 다른 쪽이 에러를 내고 종료된다.
+`cluster` 없이 같은 인덱서를 실수로 두 개 띄우면, 커밋할 때 DB에 저장된 블록 번호가 예상과 다른 쪽이 에러를 내고 종료된다.
 
 ### Reorg
 
@@ -100,7 +187,15 @@ RPC가 에러 없이 일부 로그를 빼고 응답하는 경우가 있다. 블�
 | DB 저장만, 1만 행씩 | 138,000 행/초 | 189,000 행/초 |
 | DB 저장만, 1행씩 | 218 커밋/초 | 267 커밋/초 |
 
-개발 PC에서 측정했다. 1만 행씩 저장하는 항목은 실행할 때마다 20% 넘게 차이가 난다.
+인스턴스를 늘렸을 때의 결과는 다음과 같다. 블록당 로그가 100개이고 `bloom`을 쓴다. mock 노드는 인스턴스마다 하나씩 두고, PostgreSQL은 하나를 같이 쓴다.
+
+| 인스턴스 | 처리량 |
+|---:|---:|
+| 1 | 960 블록/초 |
+| 2 | 1,588 블록/초 |
+| 4 | 2,292 블록/초 |
+
+모두 개발 PC 한 대에서 측정했다. 1만 행씩 저장하는 항목은 실행할 때마다 20% 넘게 차이가 난다.
 
 ```powershell
 $env:DATABASE_URL = "postgres://indexer:indexer@127.0.0.1:5433/indexer"
@@ -115,7 +210,8 @@ cargo run --release -p indexer-bench
 - `bloom`은 한 블록에서 로그가 일부만 누락되면 찾지 못한다. `receipts`를 써야 한다.
 - 블록 헤더는 검증하지 않고 RPC를 믿는다.
 - 영수증 형식이 이더리움과 다른 일부 L2에서는 `none`만 쓸 수 있다.
-- DB에 커밋하는 동안에는 다음 블록을 요청하지 않는다. 로그가 많은 컨트랙트에서는 이 부분이 병목이다.
+- DB에 커밋하는 동안에는 다음 블록을 요청하지 않는다. 로그가 많은 컨트랙트에서는 이 부분이 병목이고, 인스턴스를 늘리면 줄어든다.
+- 최신 블록은 인스턴스가 여러 개여도 하나만 처리한다.
 
 ## 테스트
 
@@ -132,4 +228,4 @@ $env:TEST_ANVIL_URL = "http://127.0.0.1:8546"
 cargo test --workspace -- --include-ignored
 ```
 
-`crates/core/tests/engine.rs`에는 reorg, 강제 종료, 요청 실패를 무작위로 섞은 시나리오 1,000개를 돌리는 테스트가 있다. 실패하면 출력된 시드로 재현할 수 있다.
+`crates/core/tests/engine.rs`에는 reorg, 강제 종료, 요청 실패를 무작위로 섞은 시나리오 1,000개를 돌리는 테스트가 있다. 실패하면 출력된 시드로 재현할 수 있다. `crates/postgres/tests/shared.rs`는 인스턴스 4개를 무작위로 죽이면서 reorg를 일으키고, 최종 결과가 체인과 같은지 확인한다.
