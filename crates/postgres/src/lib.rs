@@ -1,7 +1,12 @@
 //! PostgreSQL sink. Rows and the cursor change in one transaction, so the
 //! tables always hold exactly the blocks up to the cursor.
+//!
+//! Several instances can share a stream through [`SharedPostgres`]. Meanwhile
+//! the tables also hold blocks of segments that lie after the cursor.
 
-use std::{collections::HashSet, fmt::Write};
+mod shared;
+
+use std::{collections::HashSet, fmt::Write, sync::Arc};
 
 use async_trait::async_trait;
 use indexer_core::{
@@ -9,6 +14,8 @@ use indexer_core::{
     Value,
 };
 use sqlx::{AssertSqlSafe, PgPool, Postgres, Transaction, postgres::PgPoolOptions};
+
+pub use shared::{PostgresLease, SharedConfig, SharedPostgres};
 
 /// Rows are sent to the server in pieces of about this size.
 const COPY_BUFFER: usize = 1 << 20;
@@ -25,10 +32,13 @@ pub struct PostgresSinkConfig {
     pub fingerprint: String,
 }
 
+#[derive(Clone)]
 pub struct PostgresSink {
     pool: PgPool,
     stream: String,
-    tables: Vec<Table>,
+    tables: Arc<[Table]>,
+    /// The lease that allows writing to a shared stream.
+    owner: Option<String>,
 }
 
 impl PostgresSink {
@@ -47,7 +57,8 @@ impl PostgresSink {
         let sink = Self {
             pool,
             stream: config.stream,
-            tables,
+            tables: tables.into(),
+            owner: None,
         };
         sink.register(&config.fingerprint).await?;
         Ok(sink)
@@ -94,6 +105,37 @@ impl PostgresSink {
             "CREATE TABLE IF NOT EXISTS _indexer_tables (
                 table_name text PRIMARY KEY,
                 stream     text NOT NULL REFERENCES _indexer_streams ON DELETE CASCADE
+            )",
+        )
+        .execute(&mut *tx)
+        .await
+        .map_err(backend)?;
+        // At most one instance follows the chain, while it has the lease.
+        // `shared_to` is the end of the last segment, while there are any.
+        sqlx::query(
+            "ALTER TABLE _indexer_streams
+                 ADD COLUMN IF NOT EXISTS lease_owner text,
+                 ADD COLUMN IF NOT EXISTS lease_until timestamptz,
+                 ADD COLUMN IF NOT EXISTS shared_to   bigint",
+        )
+        .execute(&mut *tx)
+        .await
+        .map_err(backend)?;
+        sqlx::query(
+            "CREATE TABLE IF NOT EXISTS _indexer_segments (
+                stream       text   NOT NULL REFERENCES _indexer_streams ON DELETE CASCADE,
+                first_block  bigint NOT NULL,
+                last_block   bigint NOT NULL,
+                block_number bigint,
+                block_hash   bytea,
+                parent_hash  bytea,
+                lease_owner  text,
+                lease_until  timestamptz,
+                PRIMARY KEY (stream, first_block),
+                CHECK (first_block <= last_block),
+                CHECK (block_number BETWEEN first_block AND last_block),
+                CHECK ((block_number IS NULL) = (block_hash IS NULL)),
+                CHECK ((block_number IS NULL) = (parent_hash IS NULL))
             )",
         )
         .execute(&mut *tx)
@@ -147,7 +189,7 @@ impl PostgresSink {
                     .execute(&mut *tx)
                     .await
                     .map_err(backend)?;
-                for table in &self.tables {
+                for table in self.tables.iter() {
                     self.create_table(&mut tx, table).await?;
                 }
             }
@@ -205,6 +247,58 @@ impl PostgresSink {
             .execute(&mut **tx)
             .await
             .map_err(backend)?;
+        Ok(())
+    }
+
+    /// Makes sure that no other instances share the stream.
+    async fn claim_alone(&self) -> Result<(), SinkError> {
+        let (shared, leased): (bool, bool) = sqlx::query_as(
+            "UPDATE _indexer_streams
+             SET lease_owner = CASE WHEN lease_until > clock_timestamp() THEN lease_owner END
+             WHERE stream = $1
+             RETURNING shared_to IS NOT NULL, lease_owner IS NOT NULL",
+        )
+        .bind(&self.stream)
+        .fetch_one(&self.pool)
+        .await
+        .map_err(backend)?;
+        if shared {
+            return Err(SinkError::Invalid(format!(
+                "several instances have started to index stream {:?} in parts; they must \
+                 finish that before one can continue alone",
+                self.stream
+            )));
+        }
+        if leased {
+            return Err(SinkError::Invalid(format!(
+                "stream {:?} is in use by an instance that shares it with others",
+                self.stream
+            )));
+        }
+        Ok(())
+    }
+
+    async fn insert(
+        &self,
+        tx: &mut Transaction<'_, Postgres>,
+        records: &[Record],
+    ) -> Result<(), SinkError> {
+        let mut by_table = vec![vec![]; self.tables.len()];
+        for record in records {
+            let Some(records) = by_table.get_mut(record.table) else {
+                return Err(SinkError::Invalid(format!(
+                    "a record is for table {}, but there are only {}",
+                    record.table,
+                    self.tables.len()
+                )));
+            };
+            records.push(record);
+        }
+        for (table, records) in self.tables.iter().zip(&by_table) {
+            if !records.is_empty() {
+                self.copy(tx, table, records).await?;
+            }
+        }
         Ok(())
     }
 
@@ -328,6 +422,9 @@ fn write_hex(buffer: &mut String, bytes: &[u8]) {
 #[async_trait]
 impl Sink for PostgresSink {
     async fn load(&self) -> Result<Progress, SinkError> {
+        if self.owner.is_none() {
+            self.claim_alone().await?;
+        }
         let (number, hash, finalized): (Option<i64>, Option<Vec<u8>>, Option<i64>) =
             sqlx::query_as(
                 "SELECT block_number, block_hash, finalized FROM _indexer_streams
@@ -375,6 +472,8 @@ impl Sink for PostgresSink {
                  WHERE stream = $1
                    AND block_number IS NOT DISTINCT FROM $5
                    AND block_hash IS NOT DISTINCT FROM $6
+                   AND lease_owner IS NOT DISTINCT FROM $7
+                   AND shared_to IS NULL
                  RETURNING stream
              ), pruned AS (
                  DELETE FROM _indexer_checkpoints USING moved
@@ -393,6 +492,7 @@ impl Sink for PostgresSink {
         .bind(commit.finalized.map(to_i64).transpose()?)
         .bind(from_number)
         .bind(from_hash)
+        .bind(&self.owner)
         .execute(&mut *tx)
         .await
         .map_err(backend)?
@@ -402,22 +502,7 @@ impl Sink for PostgresSink {
                 expected: commit.previous,
             });
         }
-        let mut records = vec![vec![]; self.tables.len()];
-        for record in &commit.records {
-            let Some(records) = records.get_mut(record.table) else {
-                return Err(SinkError::Invalid(format!(
-                    "a record is for table {}, but there are only {}",
-                    record.table,
-                    self.tables.len()
-                )));
-            };
-            records.push(record);
-        }
-        for (table, records) in self.tables.iter().zip(&records) {
-            if !records.is_empty() {
-                self.copy(&mut tx, table, records).await?;
-            }
-        }
+        self.insert(&mut tx, &commit.records).await?;
         tx.commit().await.map_err(backend)
     }
 
@@ -430,13 +515,15 @@ impl Sink for PostgresSink {
         let moved = sqlx::query(
             "UPDATE _indexer_streams
              SET block_number = $2, block_hash = $3, updated_at = now()
-             WHERE stream = $1 AND block_number = $4 AND block_hash = $5",
+             WHERE stream = $1 AND block_number = $4 AND block_hash = $5
+               AND lease_owner IS NOT DISTINCT FROM $6 AND shared_to IS NULL",
         )
         .bind(&self.stream)
         .bind(to_number)
         .bind(to_hash)
         .bind(from_number)
         .bind(from_hash)
+        .bind(&self.owner)
         .execute(&mut *tx)
         .await
         .map_err(backend)?
@@ -452,7 +539,7 @@ impl Sink for PostgresSink {
             .execute(&mut *tx)
             .await
             .map_err(backend)?;
-        for table in &self.tables {
+        for table in self.tables.iter() {
             let name = quote(&table.name);
             let delete = format!("DELETE FROM {name} WHERE block_number > $1");
             sqlx::query(AssertSqlSafe(delete))

@@ -13,7 +13,7 @@ use indexer_core::{
     Value,
 };
 use indexer_evm::{EventConfig, EvmEvents, EvmSource, EvmSourceConfig, Finality, Verification};
-use indexer_postgres::{PostgresSink, PostgresSinkConfig};
+use indexer_postgres::{PostgresSink, PostgresSinkConfig, SharedConfig, SharedPostgres};
 use sqlx::{AssertSqlSafe, PgPool};
 
 use crate::node::{CONTRACT, EVENT, NodeConfig, Server};
@@ -99,6 +99,25 @@ async fn main() -> Result<()> {
             result.requests
         );
     }
+
+    println!("\n| instances, a node each | blocks/s | rows/s |\n|---:|---:|---:|");
+    let blocks = 8_000;
+    let node = NodeConfig {
+        head: blocks - 1,
+        ..node
+    };
+    for instances in [1, 2, 4] {
+        let mut runs = vec![];
+        for _ in 0..args.runs {
+            runs.push(shared(&args, &pool, instances, node).await?);
+        }
+        let seconds = median(runs).elapsed.as_secs_f64();
+        println!(
+            "| {instances} | {:.0} | {:.0} |",
+            blocks as f64 / seconds,
+            (blocks * node.logs_per_block) as f64 / seconds
+        );
+    }
     Ok(())
 }
 
@@ -110,21 +129,26 @@ fn median(mut runs: Vec<Measurement>) -> Measurement {
 async fn open(args: &Args) -> Result<(PostgresSink, EvmEvents, String)> {
     let nanos = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
     let name = format!("bench_{nanos}");
+    let (sink, events) = join(args, &name).await?;
+    Ok((sink, events, name))
+}
+
+async fn join(args: &Args, name: &str) -> Result<(PostgresSink, EvmEvents)> {
     let events = EvmEvents::new(&[EventConfig {
-        table: name.clone(),
+        table: name.into(),
         contracts: vec![CONTRACT],
         event: EVENT.into(),
     }])?;
     let sink = PostgresSink::connect(
         PostgresSinkConfig {
             url: args.database_url.clone(),
-            stream: name.clone(),
+            stream: name.into(),
             fingerprint: "bench".into(),
         },
         events.tables().to_vec(),
     )
     .await?;
-    Ok((sink, events, name))
+    Ok((sink, events))
 }
 
 /// Checks the row count, so that a fast but wrong run cannot pass, and cleans up.
@@ -159,6 +183,7 @@ async fn sink(args: &Args, pool: &PgPool, commits: u64, rows: u64) -> Result<Mea
     let batches: Vec<_> = (0..commits)
         .map(|number| Commit {
             previous: number.checked_sub(1).map(block),
+            parent_hash: block(number.wrapping_sub(1)).hash,
             cursor: block(number),
             finalized: Some(commits),
             records: (0..rows)
@@ -190,6 +215,36 @@ async fn sink(args: &Args, pool: &PgPool, commits: u64, rows: u64) -> Result<Mea
     })
 }
 
+async fn source(
+    server: &Server,
+    events: &EvmEvents,
+    verification: Verification,
+) -> Result<EvmSource> {
+    let config = EvmSourceConfig {
+        rpc_url: server.url.clone(),
+        chain_id: 1,
+        events: events.filters(),
+        finality: Finality::Finalized,
+        verification,
+        max_concurrent_requests: 8,
+        max_header_batch: 100,
+    };
+    Ok(EvmSource::connect(config).await?)
+}
+
+fn engine_config(end_block: u64) -> EngineConfig {
+    EngineConfig {
+        start_block: 0,
+        end_block: Some(end_block),
+        batch_size: 100,
+        max_batch_size: 2_000,
+        concurrency: 4,
+        poll_interval: Duration::from_millis(50),
+        max_retries: 3,
+        retry_backoff: Duration::from_millis(100),
+    }
+}
+
 async fn end_to_end(
     args: &Args,
     pool: &PgPool,
@@ -198,31 +253,8 @@ async fn end_to_end(
 ) -> Result<Measurement> {
     let server = Server::start(node).await?;
     let (sink, events, table) = open(args).await?;
-    let source = EvmSource::connect(EvmSourceConfig {
-        rpc_url: server.url.clone(),
-        chain_id: 1,
-        events: events.filters(),
-        finality: Finality::Finalized,
-        verification,
-        max_concurrent_requests: 8,
-        max_header_batch: 100,
-    })
-    .await?;
-    let engine = Engine::new(
-        source,
-        events,
-        sink,
-        EngineConfig {
-            start_block: 0,
-            end_block: Some(node.head),
-            batch_size: 100,
-            max_batch_size: 2_000,
-            concurrency: 4,
-            poll_interval: Duration::from_secs(1),
-            max_retries: 3,
-            retry_backoff: Duration::from_millis(100),
-        },
-    )?;
+    let source = source(&server, &events, verification).await?;
+    let engine = Engine::new(source, events, sink, engine_config(node.head))?;
 
     server.take_requests();
     let started = Instant::now();
@@ -233,5 +265,43 @@ async fn end_to_end(
     Ok(Measurement {
         elapsed,
         requests: server.take_requests(),
+    })
+}
+
+async fn shared(
+    args: &Args,
+    pool: &PgPool,
+    instances: usize,
+    node: NodeConfig,
+) -> Result<Measurement> {
+    let (_, _, table) = open(args).await?;
+    let mut servers = vec![];
+    let mut engines = vec![];
+    for _ in 0..instances {
+        let server = Server::start(node).await?;
+        let (sink, events) = join(args, &table).await?;
+        let config = SharedConfig {
+            segment_size: 1_000,
+            lease: Duration::from_secs(30),
+        };
+        let sink = SharedPostgres::new(sink, config)?;
+        let source = source(&server, &events, Verification::Bloom).await?;
+        engines.push(Engine::new(source, events, sink, engine_config(node.head))?);
+        servers.push(server);
+    }
+
+    let started = Instant::now();
+    let mut runs = tokio::task::JoinSet::new();
+    for engine in engines {
+        runs.spawn(async move { engine.run_shared(&CancellationToken::new()).await });
+    }
+    while let Some(outcome) = runs.join_next().await {
+        outcome??;
+    }
+    let elapsed = started.elapsed();
+    close(pool, &table, (node.head + 1) * node.logs_per_block).await?;
+    Ok(Measurement {
+        elapsed,
+        requests: servers.iter().map(Server::take_requests).sum(),
     })
 }

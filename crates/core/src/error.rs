@@ -21,6 +21,9 @@ pub struct ProcessError(pub String);
 pub enum SinkError {
     #[error("stored cursor is not {expected:?}; is another process running this stream?")]
     CursorConflict { expected: Option<BlockRef> },
+    /// Another instance has taken over, so nothing was written.
+    #[error("the lease was lost to another instance")]
+    LeaseLost,
     #[error("{0}")]
     Invalid(String),
     #[error("storage error: {0}")]

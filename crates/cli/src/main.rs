@@ -6,7 +6,7 @@ use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 use indexer_core::{CancellationToken, Engine, Outcome, Processor};
 use indexer_evm::{EventConfig, EvmEvents, EvmSource, EvmSourceConfig};
-use indexer_postgres::{PostgresSink, PostgresSinkConfig};
+use indexer_postgres::{PostgresSink, PostgresSinkConfig, SharedPostgres};
 use tracing::info;
 use tracing_subscriber::EnvFilter;
 
@@ -84,13 +84,7 @@ async fn run(config: Config) -> Result<()> {
     .await
     .context("could not open the sink")?;
 
-    let engine = Engine::new(
-        source,
-        processor,
-        sink,
-        config.engine.build(start_block, end_block),
-    )?;
-
+    let engine = config.engine.build(start_block, end_block);
     let shutdown = CancellationToken::new();
     tokio::spawn({
         let shutdown = shutdown.clone();
@@ -102,7 +96,19 @@ async fn run(config: Config) -> Result<()> {
         }
     });
 
-    match engine.run(&shutdown).await? {
+    let outcome = match config.cluster {
+        Some(cluster) => {
+            let sink =
+                SharedPostgres::new(sink, cluster.into()).context("invalid cluster config")?;
+            let engine = Engine::new(source, processor, sink, engine)?;
+            engine.run_shared(&shutdown).await?
+        }
+        None => {
+            let engine = Engine::new(source, processor, sink, engine)?;
+            engine.run(&shutdown).await?
+        }
+    };
+    match outcome {
         Outcome::Completed => info!("reached end_block"),
         Outcome::Stopped => info!("stopped; run again to resume"),
     }
