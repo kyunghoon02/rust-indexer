@@ -60,30 +60,50 @@ pub struct Chunk<T> {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ColumnType {
+    Bool,
+    Int64,
+    /// Integer of up to 256 bits, signed or not.
+    Int256,
     Bytes,
-    Uint256,
+    Text,
+    Json,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Column {
-    pub name: &'static str,
+    pub name: String,
     pub ty: ColumnType,
+}
+
+/// Where a processor wants its records stored.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Table {
+    pub name: String,
+    /// In addition to the position on the chain, which every table has.
+    pub columns: Vec<Column>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Value {
-    Bytes(Vec<u8>),
+    Bool(bool),
+    Int64(i64),
     /// Base-10 digits, so that sinks do not need a 256-bit integer type.
-    Uint256(String),
+    Int256(String),
+    Bytes(Vec<u8>),
+    Text(String),
+    /// A serialized JSON document.
+    Json(String),
 }
 
 /// One output row. `(block.hash, log_index)` identifies it uniquely.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Record {
+    /// Index into [`crate::Processor::tables`].
+    pub table: usize,
     pub block: BlockRef,
     pub tx_hash: [u8; 32],
     pub log_index: u64,
-    /// Matches [`crate::Processor::columns`] in length and order.
+    /// Matches the columns of the table in length and order.
     pub values: Vec<Value>,
 }
 

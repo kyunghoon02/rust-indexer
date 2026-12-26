@@ -1,8 +1,8 @@
-//! Ethereum-compatible JSON-RPC source and ERC-20 decoding.
+//! Ethereum-compatible JSON-RPC source and event decoding.
 
-mod erc20;
+mod events;
 mod source;
 mod throttle;
 
-pub use erc20::Erc20Transfer;
-pub use source::{EvmSource, EvmSourceConfig, Finality, Verification};
+pub use events::{EventConfig, EvmEvents};
+pub use source::{EventFilter, EvmSource, EvmSourceConfig, Finality, Verification};

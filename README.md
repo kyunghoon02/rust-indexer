@@ -2,7 +2,7 @@
 
 [![CI](https://github.com/kyunghoon02/rust-indexer/actions/workflows/ci.yml/badge.svg)](https://github.com/kyunghoon02/rust-indexer/actions/workflows/ci.yml)
 
-이더리움 JSON-RPC로 ERC-20 `Transfer` 이벤트를 받아 PostgreSQL에 저장하는 Rust 인덱서다. 프로세스가 중간에 죽거나, reorg가 나거나, RPC 응답에서 로그가 누락돼도 DB가 체인과 어긋나지 않게 만들었다.
+이더리움 JSON-RPC로 컨트랙트 이벤트를 받아 PostgreSQL에 저장하는 Rust 인덱서다. 어떤 이벤트를 저장할지는 YAML에 적는다. 프로세스가 중간에 죽거나, reorg가 나거나, RPC 응답에서 로그가 누락돼도 DB가 체인과 어긋나지 않게 만들었다.
 
 ## 실행 방법
 
@@ -19,12 +19,40 @@ cargo run --release -- run --config indexer.example.yaml
 
 `end_block`을 지우면 최신 블록을 계속 따라간다. `Ctrl+C`로 종료한 뒤 다시 실행하면 이어서 진행한다. 로그를 더 보려면 `RUST_LOG=debug`로 실행한다.
 
+## 이벤트 설정
+
+```yaml
+processor:
+  type: evm_events
+  events:
+    - table: usdc_transfers
+      contract: "0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48"
+      event: Transfer(address indexed from_address, address indexed to_address, uint256 amount)
+```
+
+이벤트마다 테이블이 하나씩 만들어지고, 파라미터가 컬럼이 된다. `contract`에 주소를 여러 개 적으면 한 테이블에 모인다. 어느 컨트랙트에서 나온 로그인지는 `contract_address` 컬럼에 남는다.
+
+파라미터 이름은 바꿔도 되지만 타입과 `indexed`는 컨트랙트와 같아야 한다. `sqrtPriceX96` 같은 이름은 `sqrt_price_x96`으로 바뀐다.
+
+| Solidity | PostgreSQL |
+|---|---|
+| `address`, `bytes`, `bytes32` 등 | `bytea` |
+| `uint8`~`uint56`, `int8`~`int64` | `bigint` |
+| 더 큰 정수 | `numeric` |
+| `bool` | `boolean` |
+| `string` | `text` |
+| 배열, 튜플 | `jsonb` (숫자는 문자열로 저장) |
+
+`string`, `bytes`, 배열, 튜플에 `indexed`가 붙으면 체인에 해시만 남는다. 이 경우 `이름_hash` 컬럼에 해시를 저장한다.
+
+로그가 설정한 이벤트와 맞지 않으면 건너뛰지 않고 에러를 내고 종료한다. ERC-721 컨트랙트에 ERC-20 `Transfer`를 적은 경우가 그렇다. 타입을 잘못 적으면 아예 다른 이벤트로 취급돼 아무것도 저장되지 않으므로, 시작할 때 출력되는 `topic0`을 확인하는 게 좋다.
+
 ## 구조
 
 ```
 crates/
   core       인덱싱 엔진 (체인, DB와 무관)
-  evm        JSON-RPC 수집, ERC-20 디코딩
+  evm        JSON-RPC 수집, 이벤트 디코딩
   postgres   PostgreSQL 저장
   cli        YAML 설정, 실행 파일
   bench      벤치마크
@@ -81,6 +109,9 @@ cargo run --release -p indexer-bench
 
 ## 한계
 
+- 이미 만든 인덱서에는 이벤트를 추가하거나 뺄 수 없다. `name`과 테이블 이름을 새로 정해서 처음부터 받아야 한다.
+- 팩토리가 새로 배포하는 컨트랙트는 자동으로 추가되지 않는다. 주소를 직접 적어야 한다.
+- `anonymous` 이벤트는 지원하지 않는다.
 - `bloom`은 한 블록에서 로그가 일부만 누락되면 찾지 못한다. `receipts`를 써야 한다.
 - 블록 헤더는 검증하지 않고 RPC를 믿는다.
 - 영수증 형식이 이더리움과 다른 일부 L2에서는 `none`만 쓸 수 있다.

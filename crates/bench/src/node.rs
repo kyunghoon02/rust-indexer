@@ -9,13 +9,15 @@ use std::{
     time::Duration,
 };
 
-use alloy::primitives::{Address, B256, Bloom, hex};
+use alloy::primitives::{Address, B256, Bloom, b256, hex};
 use anyhow::Result;
 use axum::{Router, body::Bytes, extract::State, http::StatusCode, routing::post};
-use indexer_evm::Erc20Transfer;
 use serde_json::Value;
 
 pub const CONTRACT: Address = Address::repeat_byte(9);
+pub const EVENT: &str =
+    "Transfer(address indexed from_address, address indexed to_address, uint256 amount)";
+const TOPIC: B256 = b256!("ddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef");
 /// Server-side work per call inside one HTTP request.
 const COST_PER_CALL: Duration = Duration::from_micros(200);
 
@@ -48,7 +50,7 @@ pub struct Server {
 impl Server {
     pub async fn start(config: NodeConfig) -> Result<Self> {
         let mut bloom = Bloom::ZERO;
-        bloom.accrue_raw_log(CONTRACT, &[Erc20Transfer::TOPIC]);
+        bloom.accrue_raw_log(CONTRACT, &[TOPIC]);
         let hashes: Vec<_> = (0..150)
             .map(|index| format!("\"{}\"", B256::repeat_byte(index)))
             .collect();
@@ -161,7 +163,7 @@ impl Node {
                 write!(
                     output,
                     r#"{{"address":"{CONTRACT}","topics":["{}","{}","{}"],"data":"{}","blockNumber":"{block:#x}","blockHash":"{}","transactionHash":"{}","transactionIndex":"{index:#x}","logIndex":"{index:#x}","removed":false}}"#,
-                    Erc20Transfer::TOPIC,
+                    TOPIC,
                     B256::left_padding_from(&index.to_be_bytes()),
                     B256::left_padding_from(&block.to_be_bytes()),
                     B256::left_padding_from(&(block * 1_000_000 + index).to_be_bytes()),

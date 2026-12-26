@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 use indexer_core::{CancellationToken, Engine, Outcome, Processor};
-use indexer_evm::{Erc20Transfer, EvmSource, EvmSourceConfig};
+use indexer_evm::{EventConfig, EvmEvents, EvmSource, EvmSourceConfig};
 use indexer_postgres::{PostgresSink, PostgresSinkConfig};
 use tracing::info;
 use tracing_subscriber::EnvFilter;
@@ -53,15 +53,15 @@ async fn run(config: Config) -> Result<()> {
         max_concurrent_requests,
         max_header_batch,
     } = config.source;
-    let ProcessorConfig::Erc20Transfer { contract } = config.processor;
-    let SinkConfig::Postgres { url, table } = config.sink;
+    let ProcessorConfig::EvmEvents { events } = config.processor;
+    let SinkConfig::Postgres { url } = config.sink;
 
-    let processor = Erc20Transfer;
+    let events: Vec<EventConfig> = events.into_iter().map(Into::into).collect();
+    let processor = EvmEvents::new(&events).context("invalid processor config")?;
     let source = EvmSource::connect(EvmSourceConfig {
         rpc_url,
         chain_id,
-        contract,
-        topic: Erc20Transfer::TOPIC,
+        events: processor.filters(),
         finality: finality.into(),
         verification: verify.into(),
         max_concurrent_requests,
@@ -73,13 +73,13 @@ async fn run(config: Config) -> Result<()> {
         PostgresSinkConfig {
             url,
             stream: config.name,
-            table,
             // Only what decides the stored rows; tuning may change freely.
             fingerprint: format!(
-                "evm chain={chain_id} erc20_transfer contract={contract} start={start_block}"
+                "evm chain={chain_id} start={start_block} {}",
+                processor.fingerprint()
             ),
         },
-        Processor::columns(&processor),
+        processor.tables().to_vec(),
     )
     .await
     .context("could not open the sink")?;

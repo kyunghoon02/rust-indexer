@@ -13,7 +13,7 @@ indexer-core = { path = "crates/core" }
 indexer-evm = { path = "crates/evm" }
 indexer-postgres = { path = "crates/postgres" }
 
-alloy = { version = "2.9", default-features = false, features = ["std", "reqwest", "reqwest-rustls-tls", "provider-http", "rpc-types", "sol-types", "consensus"] }
+alloy = { version = "2.9", default-features = false, features = ["std", "reqwest", "reqwest-rustls-tls", "provider-http", "rpc-types", "dyn-abi", "json-abi", "consensus"] }
 anyhow = "1"
 async-trait = "0.1"
 clap = { version = "4", features = ["derive"] }

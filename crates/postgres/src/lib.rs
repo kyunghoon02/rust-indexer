@@ -1,25 +1,25 @@
 //! PostgreSQL sink. Rows and the cursor change in one transaction, so the
-//! table always holds exactly the blocks up to the cursor.
+//! tables always hold exactly the blocks up to the cursor.
 
-use std::fmt::Write;
+use std::{collections::HashSet, fmt::Write};
 
 use async_trait::async_trait;
 use indexer_core::{
-    BlockHash, BlockRef, Column, ColumnType, Commit, Progress, Record, Rollback, Sink, SinkError,
+    BlockHash, BlockRef, ColumnType, Commit, Progress, Record, Rollback, Sink, SinkError, Table,
     Value,
 };
 use sqlx::{AssertSqlSafe, PgPool, Postgres, Transaction, postgres::PgPoolOptions};
 
 /// Rows are sent to the server in pieces of about this size.
 const COPY_BUFFER: usize = 1 << 20;
+/// Columns that every table starts with.
+const POSITION: [&str; 4] = ["block_number", "block_hash", "tx_hash", "log_index"];
 
 #[derive(Debug, Clone)]
 pub struct PostgresSinkConfig {
     pub url: String,
     /// Name under which the cursor is stored.
     pub stream: String,
-    /// Created for this stream, and used by no other.
-    pub table: String,
     /// Describes what the stream indexes. A stored stream refuses to resume
     /// with a different one, since old and new rows would not belong together.
     pub fingerprint: String,
@@ -28,17 +28,17 @@ pub struct PostgresSinkConfig {
 pub struct PostgresSink {
     pool: PgPool,
     stream: String,
-    table: String,
-    columns: &'static [Column],
+    tables: Vec<Table>,
 }
 
 impl PostgresSink {
-    /// Connects, and on first use registers the stream and creates its table.
+    /// Connects, and on first use registers the stream and creates its tables.
+    /// Each table belongs to this stream only.
     pub async fn connect(
         config: PostgresSinkConfig,
-        columns: &'static [Column],
+        tables: Vec<Table>,
     ) -> Result<Self, SinkError> {
-        validate_table_name(&config.table)?;
+        validate(&tables)?;
         let pool = PgPoolOptions::new()
             .max_connections(2)
             .connect(&config.url)
@@ -47,8 +47,7 @@ impl PostgresSink {
         let sink = Self {
             pool,
             stream: config.stream,
-            table: config.table,
-            columns,
+            tables,
         };
         sink.register(&config.fingerprint).await?;
         Ok(sink)
@@ -64,7 +63,6 @@ impl PostgresSink {
         sqlx::query(
             "CREATE TABLE IF NOT EXISTS _indexer_streams (
                 stream       text PRIMARY KEY,
-                table_name   text NOT NULL UNIQUE,
                 fingerprint  text NOT NULL,
                 block_number bigint,
                 block_hash   bytea,
@@ -92,8 +90,36 @@ impl PostgresSink {
         .await
         .map_err(backend)?;
 
-        let stored: Option<(String, String)> = sqlx::query_as(
-            "SELECT table_name, fingerprint FROM _indexer_streams WHERE stream = $1",
+        sqlx::query(
+            "CREATE TABLE IF NOT EXISTS _indexer_tables (
+                table_name text PRIMARY KEY,
+                stream     text NOT NULL REFERENCES _indexer_streams ON DELETE CASCADE
+            )",
+        )
+        .execute(&mut *tx)
+        .await
+        .map_err(backend)?;
+        // Version 0.1 allowed one table per stream and kept its name there.
+        sqlx::raw_sql(
+            "DO $$ BEGIN
+                IF EXISTS (
+                    SELECT FROM pg_attribute
+                    WHERE attrelid = '_indexer_streams'::regclass
+                      AND attname = 'table_name' AND NOT attisdropped
+                ) THEN
+                    INSERT INTO _indexer_tables SELECT table_name, stream FROM _indexer_streams;
+                    ALTER TABLE _indexer_streams DROP COLUMN table_name;
+                END IF;
+            END $$",
+        )
+        .execute(&mut *tx)
+        .await
+        .map_err(backend)?;
+
+        let stored: Option<(String, Vec<String>)> = sqlx::query_as(
+            "SELECT fingerprint, ARRAY(
+                 SELECT table_name FROM _indexer_tables WHERE stream = $1
+             ) FROM _indexer_streams WHERE stream = $1",
         )
         .bind(&self.stream)
         .fetch_optional(&mut *tx)
@@ -101,15 +127,30 @@ impl PostgresSink {
         .map_err(backend)?;
 
         match stored {
-            Some((table, stored)) if table == self.table && stored == fingerprint => {}
-            Some((table, stored)) => {
-                return Err(SinkError::Invalid(format!(
-                    "stream {:?} was created for table {table:?} and {stored:?}, but the config \
-                     now says table {:?} and {fingerprint:?}; use a new name and table",
-                    self.stream, self.table
-                )));
+            Some((stored, mut names)) => {
+                let mut expected: Vec<_> = self.tables.iter().map(|table| &table.name).collect();
+                expected.sort_unstable();
+                names.sort_unstable();
+                if stored != fingerprint || !names.iter().eq(expected.iter().copied()) {
+                    return Err(SinkError::Invalid(format!(
+                        "stream {:?} was created for {stored:?} with tables {names:?}, but the \
+                         config now says {fingerprint:?} with tables {expected:?}; use a new \
+                         name and new tables",
+                        self.stream
+                    )));
+                }
             }
-            None => self.create_table(&mut tx, fingerprint).await?,
+            None => {
+                sqlx::query("INSERT INTO _indexer_streams (stream, fingerprint) VALUES ($1, $2)")
+                    .bind(&self.stream)
+                    .bind(fingerprint)
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(backend)?;
+                for table in &self.tables {
+                    self.create_table(&mut tx, table).await?;
+                }
+            }
         }
         tx.commit().await.map_err(backend)
     }
@@ -117,31 +158,31 @@ impl PostgresSink {
     async fn create_table(
         &self,
         tx: &mut Transaction<'_, Postgres>,
-        fingerprint: &str,
+        table: &Table,
     ) -> Result<(), SinkError> {
+        let name = quote(&table.name);
         // Never adopt a table we did not create: it may hold unrelated data.
         let exists: bool = sqlx::query_scalar("SELECT to_regclass($1) IS NOT NULL")
-            .bind(&self.table)
+            .bind(&name)
             .fetch_one(&mut **tx)
             .await
             .map_err(backend)?;
         if exists {
             return Err(SinkError::Invalid(format!(
-                "table {:?} already exists but does not belong to stream {:?}",
-                self.table, self.stream
+                "table {name} already exists but does not belong to stream {:?}",
+                self.stream
             )));
         }
 
-        let table = &self.table;
-        let columns: String = self
+        let columns: String = table
             .columns
             .iter()
-            .map(|column| format!("{} {} NOT NULL, ", column.name, sql_type(column.ty)))
+            .map(|column| format!("{} {} NOT NULL, ", quote(&column.name), sql_type(column.ty)))
             .collect();
-        // The table name is validated and column names are compile-time constants.
+        // All names are validated in `connect`.
         for statement in [
             format!(
-                "CREATE TABLE {table} (
+                "CREATE TABLE {name} (
                     block_number bigint NOT NULL,
                     block_hash   bytea  NOT NULL,
                     tx_hash      bytea  NOT NULL,
@@ -151,43 +192,35 @@ impl PostgresSink {
                 )"
             ),
             // Rolling back a reorg deletes by block number.
-            format!("CREATE INDEX ON {table} (block_number)"),
+            format!("CREATE INDEX ON {name} (block_number)"),
         ] {
             sqlx::query(AssertSqlSafe(statement))
                 .execute(&mut **tx)
                 .await
                 .map_err(backend)?;
         }
-        sqlx::query(
-            "INSERT INTO _indexer_streams (stream, table_name, fingerprint) VALUES ($1, $2, $3)",
-        )
-        .bind(&self.stream)
-        .bind(&self.table)
-        .bind(fingerprint)
-        .execute(&mut **tx)
-        .await
-        .map_err(backend)?;
+        sqlx::query("INSERT INTO _indexer_tables (table_name, stream) VALUES ($1, $2)")
+            .bind(&table.name)
+            .bind(&self.stream)
+            .execute(&mut **tx)
+            .await
+            .map_err(backend)?;
         Ok(())
     }
 
-    /// Loads records with `COPY`. A duplicate key fails the whole commit: the
-    /// cursor already prevents replays, so it means a bug that must not be
-    /// hidden.
+    /// Loads the records of one table with `COPY`. A duplicate key fails the
+    /// whole commit: the cursor already prevents replays, so it means a bug
+    /// that must not be hidden.
     async fn copy(
         &self,
         tx: &mut Transaction<'_, Postgres>,
-        records: &[Record],
+        table: &Table,
+        records: &[&Record],
     ) -> Result<(), SinkError> {
-        if records.is_empty() {
-            return Ok(());
-        }
-        let mut statement = format!(
-            "COPY {} (block_number, block_hash, tx_hash, log_index",
-            self.table
-        );
-        for column in self.columns {
+        let mut statement = format!("COPY {} ({}", quote(&table.name), POSITION.join(", "));
+        for column in &table.columns {
             statement.push_str(", ");
-            statement.push_str(column.name);
+            statement.push_str(&quote(&column.name));
         }
         statement.push_str(") FROM STDIN");
 
@@ -196,7 +229,7 @@ impl PostgresSink {
         let mut copy = tx.copy_in_raw(&statement).await.map_err(backend)?;
         let mut buffer = String::with_capacity(COPY_BUFFER + 1024);
         for record in records {
-            if let Err(error) = write_row(&mut buffer, record, self.columns) {
+            if let Err(error) = write_row(&mut buffer, record, table) {
                 copy.abort(error.to_string()).await.map_err(backend)?;
                 return Err(error);
             }
@@ -218,14 +251,15 @@ impl PostgresSink {
     }
 }
 
-/// Appends one line in the `COPY` text format. Every value is hex or decimal
-/// digits, so nothing needs escaping.
-fn write_row(buffer: &mut String, record: &Record, columns: &[Column]) -> Result<(), SinkError> {
+/// Appends one line in the `COPY` text format.
+fn write_row(buffer: &mut String, record: &Record, table: &Table) -> Result<(), SinkError> {
+    let columns = &table.columns;
     if record.values.len() != columns.len() {
         return Err(SinkError::Invalid(format!(
-            "a record has {} values for {} columns",
+            "a record has {} values for {} columns of table {}",
             record.values.len(),
-            columns.len()
+            columns.len(),
+            table.name
         )));
     }
     let number = to_i64(record.block.number)?;
@@ -238,11 +272,18 @@ fn write_row(buffer: &mut String, record: &Record, columns: &[Column]) -> Result
     for (value, column) in record.values.iter().zip(columns) {
         buffer.push('\t');
         match (value, column.ty) {
+            (Value::Bool(value), ColumnType::Bool) => {
+                buffer.push(if *value { 't' } else { 'f' });
+            }
+            (Value::Int64(value), ColumnType::Int64) => {
+                write!(buffer, "{value}").expect("writing to a string cannot fail");
+            }
+            (Value::Int256(text), ColumnType::Int256) if is_integer(text) => buffer.push_str(text),
             (Value::Bytes(bytes), ColumnType::Bytes) => write_hex(buffer, bytes),
-            (Value::Uint256(digits), ColumnType::Uint256)
-                if !digits.is_empty() && digits.bytes().all(|byte| byte.is_ascii_digit()) =>
+            (Value::Text(text), ColumnType::Text) | (Value::Json(text), ColumnType::Json)
+                if !text.contains('\0') =>
             {
-                buffer.push_str(digits);
+                write_text(buffer, text);
             }
             _ => {
                 return Err(SinkError::Invalid(format!(
@@ -254,6 +295,24 @@ fn write_row(buffer: &mut String, record: &Record, columns: &[Column]) -> Result
     }
     buffer.push('\n');
     Ok(())
+}
+
+fn is_integer(text: &str) -> bool {
+    let digits = text.strip_prefix('-').unwrap_or(text);
+    !digits.is_empty() && digits.bytes().all(|byte| byte.is_ascii_digit())
+}
+
+/// Escapes what would otherwise end the value or the row.
+fn write_text(buffer: &mut String, text: &str) {
+    for c in text.chars() {
+        match c {
+            '\\' => buffer.push_str("\\\\"),
+            '\t' => buffer.push_str("\\t"),
+            '\n' => buffer.push_str("\\n"),
+            '\r' => buffer.push_str("\\r"),
+            c => buffer.push(c),
+        }
+    }
 }
 
 fn write_hex(buffer: &mut String, bytes: &[u8]) {
@@ -343,7 +402,22 @@ impl Sink for PostgresSink {
                 expected: commit.previous,
             });
         }
-        self.copy(&mut tx, &commit.records).await?;
+        let mut records = vec![vec![]; self.tables.len()];
+        for record in &commit.records {
+            let Some(records) = records.get_mut(record.table) else {
+                return Err(SinkError::Invalid(format!(
+                    "a record is for table {}, but there are only {}",
+                    record.table,
+                    self.tables.len()
+                )));
+            };
+            records.push(record);
+        }
+        for (table, records) in self.tables.iter().zip(&records) {
+            if !records.is_empty() {
+                self.copy(&mut tx, table, records).await?;
+            }
+        }
         tx.commit().await.map_err(backend)
     }
 
@@ -378,13 +452,15 @@ impl Sink for PostgresSink {
             .execute(&mut *tx)
             .await
             .map_err(backend)?;
-        // The table name is validated in `connect`.
-        let delete = format!("DELETE FROM {} WHERE block_number > $1", self.table);
-        sqlx::query(AssertSqlSafe(delete))
-            .bind(keep)
-            .execute(&mut *tx)
-            .await
-            .map_err(backend)?;
+        for table in &self.tables {
+            let name = quote(&table.name);
+            let delete = format!("DELETE FROM {name} WHERE block_number > $1");
+            sqlx::query(AssertSqlSafe(delete))
+                .bind(keep)
+                .execute(&mut *tx)
+                .await
+                .map_err(backend)?;
+        }
         tx.commit().await.map_err(backend)
     }
 }
@@ -414,13 +490,46 @@ fn to_u64(value: i64) -> Result<u64, SinkError> {
 
 fn sql_type(ty: ColumnType) -> &'static str {
     match ty {
+        ColumnType::Bool => "boolean",
+        ColumnType::Int64 => "bigint",
+        ColumnType::Int256 => "numeric(78, 0)",
         ColumnType::Bytes => "bytea",
-        ColumnType::Uint256 => "numeric(78, 0)",
+        ColumnType::Text => "text",
+        ColumnType::Json => "jsonb",
     }
 }
 
-/// Table names go into SQL text, so only plain lowercase identifiers pass.
-fn validate_table_name(name: &str) -> Result<(), SinkError> {
+/// Lets names like `from` and `order` be used. Safe only for validated names.
+fn quote(name: &str) -> String {
+    format!("\"{name}\"")
+}
+
+fn validate(tables: &[Table]) -> Result<(), SinkError> {
+    let mut names = HashSet::new();
+    for table in tables {
+        validate_name("table", &table.name)?;
+        if !names.insert(&table.name) {
+            return Err(SinkError::Invalid(format!(
+                "table {:?} is used twice",
+                table.name
+            )));
+        }
+        let mut columns = HashSet::from(POSITION);
+        for column in &table.columns {
+            validate_name("column", &column.name)?;
+            if !columns.insert(&column.name) {
+                return Err(SinkError::Invalid(format!(
+                    "table {:?} would have two columns named {:?}",
+                    table.name, column.name
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Names go into SQL text, so only plain lowercase identifiers pass.
+fn validate_name(kind: &str, name: &str) -> Result<(), SinkError> {
     let mut chars = name.chars();
     let valid = name.len() <= 63
         && chars.next().is_some_and(|c| c.is_ascii_lowercase())
@@ -429,7 +538,7 @@ fn validate_table_name(name: &str) -> Result<(), SinkError> {
         Ok(())
     } else {
         Err(SinkError::Invalid(format!(
-            "table name {name:?} must be 1-63 characters of a-z, 0-9 and _, starting with a letter"
+            "{kind} name {name:?} must be 1-63 characters of a-z, 0-9 and _, starting with a letter"
         )))
     }
 }
@@ -445,22 +554,28 @@ fn backend(error: sqlx::Error) -> SinkError {
 
 #[cfg(test)]
 mod tests {
+    use indexer_core::Column;
+
     use super::*;
+
+    fn table(name: &str, columns: &[(&str, ColumnType)]) -> Table {
+        Table {
+            name: name.into(),
+            columns: columns
+                .iter()
+                .map(|&(name, ty)| Column {
+                    name: name.into(),
+                    ty,
+                })
+                .collect(),
+        }
+    }
 
     #[test]
     fn rows_are_written_in_copy_format_and_reject_bad_values() {
-        const COLUMNS: &[Column] = &[
-            Column {
-                name: "data",
-                ty: ColumnType::Bytes,
-            },
-            Column {
-                name: "amount",
-                ty: ColumnType::Uint256,
-            },
-        ];
-        let write = |values| {
+        let write = |columns: &[(&str, ColumnType)], values| {
             let record = Record {
+                table: 0,
                 block: BlockRef {
                     number: 5,
                     hash: BlockHash([0xab; 32]),
@@ -470,32 +585,58 @@ mod tests {
                 values,
             };
             let mut buffer = String::new();
-            write_row(&mut buffer, &record, COLUMNS).map(|()| buffer)
+            write_row(&mut buffer, &record, &table("t", columns)).map(|()| buffer)
         };
-        let amount = |digits: &str| Value::Uint256(digits.into());
+        let columns = [
+            ("a", ColumnType::Bytes),
+            ("b", ColumnType::Int256),
+            ("c", ColumnType::Int64),
+            ("d", ColumnType::Bool),
+            ("e", ColumnType::Text),
+        ];
+        let row = vec![
+            Value::Bytes(vec![]),
+            Value::Int256("-12".into()),
+            Value::Int64(-3),
+            Value::Bool(true),
+            Value::Text("a\tb\n\\N\r".into()),
+        ];
         assert_eq!(
-            write(vec![Value::Bytes(vec![]), amount("12")]).unwrap(),
+            write(&columns, row.clone()).unwrap(),
             format!(
-                "5\t\\\\x{}\t\\\\x{}\t7\t\\\\x\t12\n",
+                "5\t\\\\x{}\t\\\\x{}\t7\t\\\\x\t-12\t-3\tt\ta\\tb\\n\\\\N\\r\n",
                 "ab".repeat(32),
                 "0f".repeat(32)
             )
         );
+        assert!(write(&columns[1..], row).is_err());
         // Anything else could smuggle in extra columns or rows.
-        for bad in ["", "-1", "1\t2", "1\n", "NaN", "\\N"] {
-            assert!(
-                write(vec![Value::Bytes(vec![]), amount(bad)]).is_err(),
-                "{bad:?}"
-            );
+        for bad in ["", "-", "--1", "1-", "1\t2", "1\n", "NaN", "\\N"] {
+            let result = write(&columns[1..2], vec![Value::Int256(bad.into())]);
+            assert!(result.is_err(), "{bad:?}");
         }
-        assert!(write(vec![amount("1"), amount("1")]).is_err());
-        assert!(write(vec![Value::Bytes(vec![])]).is_err());
+        assert!(write(&columns[..1], vec![Value::Int64(1)]).is_err());
+        assert!(write(&columns[4..], vec![Value::Text("\0".into())]).is_err());
     }
 
     #[test]
-    fn table_names_cannot_inject_sql() {
+    fn tables_must_not_clash() {
+        let ty = ColumnType::Bytes;
+        assert!(validate(&[table("a", &[("from", ty)]), table("b", &[("from", ty)])]).is_ok());
+        for bad in [
+            vec![table("a", &[]), table("a", &[])],
+            vec![table("a", &[("x", ty), ("x", ty)])],
+            vec![table("a", &[("block_number", ty)])],
+            vec![table("a", &[("x\"", ty)])],
+        ] {
+            assert!(validate(&bad).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn names_cannot_inject_sql() {
         for good in ["transfers", "t", "usdc_2024"] {
-            assert!(validate_table_name(good).is_ok(), "{good}");
+            assert!(validate_name("table", good).is_ok(), "{good}");
         }
         let long = "a".repeat(64);
         for bad in [
@@ -510,7 +651,7 @@ mod tests {
             "é",
             &long,
         ] {
-            assert!(validate_table_name(bad).is_err(), "{bad}");
+            assert!(validate_name("table", bad).is_err(), "{bad}");
         }
     }
 }

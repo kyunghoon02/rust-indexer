@@ -6,22 +6,28 @@
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use alloy::{
-    primitives::{Address, B256, U256, hex},
+    primitives::{Address, B256, U256, hex, keccak256},
     providers::{DynProvider, Provider, ProviderBuilder},
     rpc::types::{Filter, TransactionReceipt},
 };
 use indexer_core::{CancellationToken, Engine, EngineConfig, Outcome, Processor};
-use indexer_evm::{Erc20Transfer, EvmSource, EvmSourceConfig, Finality, Verification};
+use indexer_evm::{EventConfig, EvmEvents, EvmSource, EvmSourceConfig, Finality, Verification};
 use indexer_postgres::{PostgresSink, PostgresSinkConfig};
 use serde_json::{Value, json};
 use sqlx::{AssertSqlSafe, PgPool};
 
-/// Emits `Transfer(caller, 0x42, calldata)` for every call.
+fn transfer_topic() -> B256 {
+    keccak256("Transfer(address,address,uint256)")
+}
+
+/// Emits `Transfer(caller, 0x42, calldata)` and `Ping(calldata)` for every call.
 fn contract() -> Vec<u8> {
     let runtime = [
         &hex!("60206000600037" "6042" "33" "7f")[..],
-        Erc20Transfer::TOPIC.as_slice(),
-        &hex!("60206000a300"),
+        transfer_topic().as_slice(),
+        &hex!("60206000a3" "7f"),
+        keccak256("Ping(uint256)").as_slice(),
+        &hex!("60206000a100"),
     ]
     .concat();
     let length = u8::try_from(runtime.len()).unwrap();
@@ -91,9 +97,12 @@ impl Chain {
             .await;
     }
 
-    /// Transfers on the canonical chain as (block, block hash, log index, amount).
-    async fn transfers(&self, from: u64) -> Vec<(i64, Vec<u8>, i64, String)> {
-        let filter = Filter::new().address(self.contract).from_block(from);
+    /// Logs on the canonical chain as (block, block hash, log index, amount).
+    async fn logs(&self, topic: B256, from: u64) -> Vec<(i64, Vec<u8>, i64, String)> {
+        let filter = Filter::new()
+            .address(self.contract)
+            .event_signature(topic)
+            .from_block(from);
         let logs = self.provider.get_logs(&filter).await.unwrap();
         logs.iter()
             .map(|log| {
@@ -135,14 +144,19 @@ async fn assert_synced(pool: &PgPool, chain: &Chain, table: &str, start: u64) {
     }
     assert_eq!(cursor, expected, "{table} did not reach the head");
 
-    let rows: Vec<(i64, Vec<u8>, i64, String)> = sqlx::query_as(AssertSqlSafe(format!(
-        "SELECT block_number, block_hash, log_index, amount::text FROM {table}
-         ORDER BY block_number, log_index"
-    )))
-    .fetch_all(pool)
-    .await
-    .unwrap();
-    assert_eq!(rows, chain.transfers(start).await, "{table}");
+    for (table, topic) in [
+        (table.to_owned(), transfer_topic()),
+        (format!("{table}_ping"), keccak256("Ping(uint256)")),
+    ] {
+        let rows: Vec<(i64, Vec<u8>, i64, String)> = sqlx::query_as(AssertSqlSafe(format!(
+            "SELECT block_number, block_hash, log_index, amount::text FROM {table}
+             ORDER BY block_number, log_index"
+        )))
+        .fetch_all(pool)
+        .await
+        .unwrap();
+        assert_eq!(rows, chain.logs(topic, start).await, "{table}");
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -167,11 +181,23 @@ async fn database_follows_the_canonical_chain_through_reorgs() {
         ("receipts", Verification::Receipts),
     ] {
         let table = format!("reorg_{name}_{nanos}");
+        let event = |table: String, event: &str| EventConfig {
+            table,
+            contracts: vec![chain.contract],
+            event: event.into(),
+        };
+        let events = EvmEvents::new(&[
+            event(
+                table.clone(),
+                "Transfer(address indexed from, address indexed to, uint256 amount)",
+            ),
+            event(format!("{table}_ping"), "Ping(uint256 amount)"),
+        ])
+        .unwrap();
         let source = EvmSource::connect(EvmSourceConfig {
             rpc_url: rpc_url.clone(),
             chain_id,
-            contract: chain.contract,
-            topic: Erc20Transfer::TOPIC,
+            events: events.filters(),
             finality: Finality::Confirmations(0),
             verification,
             max_concurrent_requests: 8,
@@ -183,10 +209,9 @@ async fn database_follows_the_canonical_chain_through_reorgs() {
             PostgresSinkConfig {
                 url: database.clone(),
                 stream: table.clone(),
-                table: table.clone(),
                 fingerprint: "test".into(),
             },
-            Erc20Transfer.columns(),
+            events.tables().to_vec(),
         )
         .await
         .unwrap();
@@ -200,7 +225,7 @@ async fn database_follows_the_canonical_chain_through_reorgs() {
             max_retries: 8,
             retry_backoff: Duration::from_millis(20),
         };
-        let engine = Engine::new(source, Erc20Transfer, sink, config).unwrap();
+        let engine = Engine::new(source, events, sink, config).unwrap();
         let shutdown = shutdown.clone();
         streams.push((
             table,
@@ -217,10 +242,10 @@ async fn database_follows_the_canonical_chain_through_reorgs() {
         for (table, _) in &streams {
             assert_synced(&pool, &chain, table, start).await;
         }
-        let before = chain.transfers(start).await.len();
+        let before = chain.logs(transfer_topic(), start).await.len();
         // Replaces the last blocks with empty ones of the same height.
         chain.request("anvil_reorg", json!([depth, []])).await;
-        orphaned += before - chain.transfers(start).await.len();
+        orphaned += before - chain.logs(transfer_topic(), start).await.len();
         for (table, _) in &streams {
             assert_synced(&pool, &chain, table, start).await;
         }

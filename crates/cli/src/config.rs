@@ -3,7 +3,7 @@ use std::{path::Path, time::Duration};
 use alloy::primitives::Address;
 use anyhow::{Context, Result, bail};
 use indexer_core::EngineConfig;
-use indexer_evm::{Finality, Verification};
+use indexer_evm::{EventConfig, Finality, Verification};
 use serde::Deserialize;
 use serde_yaml_ng::Value;
 
@@ -41,13 +41,41 @@ pub enum SourceConfig {
 #[derive(Debug, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub enum ProcessorConfig {
-    Erc20Transfer { contract: Address },
+    EvmEvents { events: Vec<EventSection> },
 }
 
 #[derive(Debug, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub enum SinkConfig {
-    Postgres { url: String, table: String },
+    Postgres { url: String },
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EventSection {
+    table: String,
+    contract: OneOrMany,
+    event: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(untagged, expecting = "expected an address or a list of addresses")]
+enum OneOrMany {
+    One(Address),
+    Many(Vec<Address>),
+}
+
+impl From<EventSection> for EventConfig {
+    fn from(section: EventSection) -> Self {
+        Self {
+            table: section.table,
+            contracts: match section.contract {
+                OneOrMany::One(contract) => vec![contract],
+                OneOrMany::Many(contracts) => contracts,
+            },
+            event: section.event,
+        }
+    }
 }
 
 fn default_max_concurrent_requests() -> usize {
@@ -195,6 +223,8 @@ fn expand_str(text: &str, env: &impl Fn(&str) -> Option<String>) -> Result<Strin
 
 #[cfg(test)]
 mod tests {
+    use indexer_evm::EvmEvents;
+
     use super::*;
 
     const EXAMPLE: &str = include_str!("../../../indexer.example.yaml");
@@ -214,6 +244,11 @@ mod tests {
             rpc_url, finality, ..
         } = config.source;
         assert_eq!(rpc_url, "https://rpc.example/key: #1");
+        let ProcessorConfig::EvmEvents { events } = config.processor;
+        let events: Vec<EventConfig> = events.into_iter().map(Into::into).collect();
+        assert_eq!(events[0].contracts.len(), 1);
+        assert_eq!(events[1].contracts.len(), 2);
+        assert_eq!(EvmEvents::new(&events).unwrap().filters().len(), 3);
         assert_eq!(Finality::from(finality), Finality::Finalized);
     }
 
