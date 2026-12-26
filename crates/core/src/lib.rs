@@ -15,12 +15,14 @@
 mod adaptive;
 mod engine;
 mod error;
+mod tables;
 mod traits;
 mod types;
 
 pub use adaptive::AdaptiveSize;
 pub use engine::{Engine, EngineConfig, Outcome};
 pub use error::{EngineError, ProcessError, SinkError, SourceError};
+pub use tables::{POSITION, check_tables, group_by_table};
 pub use tokio_util::sync::CancellationToken;
 pub use traits::{Coordinator, Lease, Processor, Sink, Source};
 pub use types::{

@@ -2566,6 +2566,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "indexer-clickhouse"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "indexer-core",
+ "percent-encoding",
+ "reqwest",
+ "tokio",
+]
+
+[[package]]
 name = "indexer-core"
 version = "0.1.0"
 dependencies = [
@@ -3887,6 +3898,7 @@ dependencies = [
  "alloy",
  "anyhow",
  "clap",
+ "indexer-clickhouse",
  "indexer-core",
  "indexer-evm",
  "indexer-postgres",

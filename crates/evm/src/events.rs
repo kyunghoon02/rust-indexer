@@ -234,7 +234,8 @@ fn column_type(ty: &DynSolType) -> ColumnType {
         DynSolType::Bool => ColumnType::Bool,
         DynSolType::Int(bits) if *bits <= 64 => ColumnType::Int64,
         DynSolType::Uint(bits) if *bits < 64 => ColumnType::Int64,
-        DynSolType::Int(_) | DynSolType::Uint(_) => ColumnType::Int256,
+        DynSolType::Int(_) => ColumnType::Int256,
+        DynSolType::Uint(_) => ColumnType::Uint256,
         DynSolType::String => ColumnType::Text,
         DynSolType::Array(_) | DynSolType::FixedArray(..) | DynSolType::Tuple(_) => {
             ColumnType::Json
@@ -438,7 +439,7 @@ mod tests {
             (
                 "uint64",
                 DynSolValue::Uint(U256::from(u64::MAX), 64),
-                ColumnType::Int256,
+                ColumnType::Uint256,
                 Value::Int256(u64::MAX.to_string()),
             ),
             (
@@ -456,7 +457,7 @@ mod tests {
             (
                 "uint",
                 DynSolValue::Uint(U256::from(1), 256),
-                ColumnType::Int256,
+                ColumnType::Uint256,
                 Value::Int256("1".into()),
             ),
             (
