@@ -1,0 +1,28 @@
+# Config of the pods in deployment.yaml.
+name: mainnet
+
+source:
+  type: evm
+  chain_id: 1
+  rpc_url: ${ETH_RPC_URL}
+  start_block: 26710000
+  finality: latest
+
+processor:
+  type: evm_events
+  events:
+    - table: usdc_transfers
+      contract: "0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48"
+      event: Transfer(address indexed from_address, address indexed to_address, uint256 amount)
+
+sink:
+  type: postgres
+  url: ${DATABASE_URL}
+
+# Small numbers, to see the work move between instances.
+cluster:
+  segment_size: 500
+  lease_seconds: 10
+
+metrics:
+  listen: 0.0.0.0:9100

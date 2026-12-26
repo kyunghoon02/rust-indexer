@@ -1,0 +1,30 @@
+# Everything on a local cluster: the indexer, PostgreSQL, Prometheus, Grafana.
+# secret.env must contain ETH_RPC_URL.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+
+namespace: indexer
+
+resources:
+  - namespace.yaml
+  - ../base
+  - postgres.yaml
+  - prometheus.yaml
+  - grafana.yaml
+  - ../../docker/grafana
+
+images:
+  - name: rust-indexer
+    newTag: local
+
+configMapGenerator:
+  - name: prometheus
+    files: [prometheus.yml]
+
+secretGenerator:
+  - name: postgres
+    literals: [POSTGRES_PASSWORD=indexer]
+  - name: indexer
+    envs: [secret.env]
+    literals:
+      - DATABASE_URL=postgres://indexer:indexer@postgres:5432/indexer

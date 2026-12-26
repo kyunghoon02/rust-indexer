@@ -100,6 +100,9 @@ crates/
   clickhouse ClickHouse 저장
   cli        YAML 설정, 실행 파일
   bench      벤치마크
+k8s/
+  base       인덱서 Deployment와 설정
+  local      로컬 클러스터용 DB, 모니터링
 ```
 
 여러 블록 범위를 동시에 받아온 뒤 순서를 맞추고, parent hash가 이어지는지 확인한 다음 저장한다. finalized 블록은 묶어서 커밋하고, 아직 바뀔 수 있는 블록은 하나씩 커밋한다.
@@ -201,6 +204,27 @@ docker compose --profile app up -d --build --scale indexer=3
 ```
 
 대시보드는 http://localhost:3000/d/indexer 에서 볼 수 있다. `docker kill rust-indexer-indexer-1`로 하나를 죽이면 10초쯤 뒤에 다른 인스턴스가 이어받는다. 어떤 이벤트를 저장할지는 `docker/indexer.yaml`에서 바꾼다.
+
+## Kubernetes
+
+[kind](https://kind.sigs.k8s.io)로 만든 로컬 클러스터에 인덱서 3개와 PostgreSQL, Prometheus, Grafana를 띄운다.
+
+```powershell
+kind create cluster --name rust-indexer
+docker build -t rust-indexer:local .
+kind load docker-image rust-indexer:local --name rust-indexer
+"ETH_RPC_URL=https://..." | Set-Content -Encoding ascii k8s/local/secret.env
+kubectl apply -k k8s/local
+kubectl -n indexer port-forward svc/grafana 3000:3000
+```
+
+대시보드 주소는 위와 같고, 인스턴스가 Pod 이름으로 표시된다. 다 쓴 뒤에는 `kind delete cluster --name rust-indexer`로 지운다.
+
+`k8s/base`에는 인덱서만 있다. 다른 클러스터에 배포할 때는 `k8s/base`를 가져다 이미지 주소를 바꾸고, `DATABASE_URL`과 `ETH_RPC_URL`이 든 `indexer` Secret을 만든다. 어떤 이벤트를 저장할지는 `k8s/base/indexer.yaml`에서 바꾼다.
+
+- Pod를 정상 종료하면 맡은 작업을 바로 반납한다. 강제 종료되면 `lease_seconds`가 지난 뒤 다른 Pod가 이어받는다.
+- 인덱서는 요청을 받는 서버가 아니라서 readiness probe가 없다. 대신 새 Pod가 10초 동안 떠 있어야 다음 Pod를 교체한다. 설정이 잘못돼서 새 Pod가 바로 죽으면 기존 Pod는 그대로 남는다.
+- 과거 블록을 받을 때만 `replicas`를 늘리면 된다. 최신 블록은 Pod 하나만 처리하고 나머지는 대기한다.
 
 ## 장애 처리
 
