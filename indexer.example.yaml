@@ -57,3 +57,7 @@ engine:
 #   segment_size: 50000
 #   # Others take over after hearing nothing from an instance for this long.
 #   lease_seconds: 30
+
+# Uncomment to serve metrics for Prometheus at /metrics.
+# metrics:
+#   listen: 127.0.0.1:9100

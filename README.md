@@ -147,6 +147,34 @@ RPC 요청 한도가 병목이면 인스턴스마다 다른 RPC를 써야 빨라
 
 과거 블록을 나눠 받는 동안에는 테이블에 아직 비어 있는 구간이 있을 수 있다. 빠짐없이 저장된 마지막 블록은 `_indexer_streams`의 `block_number`에서 확인할 수 있다.
 
+## 모니터링
+
+설정에 `metrics`를 추가하면 Prometheus 지표를 `/metrics`로 내보낸다.
+
+```yaml
+metrics:
+  listen: 127.0.0.1:9100
+```
+
+| 지표 | 내용 |
+|---|---|
+| `indexer_head_block`, `indexer_committed_block` | 최신 블록과 저장한 블록 |
+| `indexer_blocks_total`, `indexer_records_total` | 저장한 블록과 행 수 |
+| `indexer_rpc_requests_total`, `indexer_rpc_seconds` | RPC 요청 결과와 응답 시간 |
+| `indexer_commit_seconds` | 커밋 시간 |
+| `indexer_reorgs_total` | 롤백한 횟수 |
+| `indexer_recovered_logs_total` | 영수증에서 되살린 로그 수 |
+| `indexer_task` | 인스턴스가 맡은 작업 (`backfill`, `follow`, `idle`) |
+
+인덱서 3개와 PostgreSQL, Prometheus, Grafana를 한 번에 띄우려면:
+
+```powershell
+$env:ETH_RPC_URL = "https://..."
+docker compose --profile app up -d --build --scale indexer=3
+```
+
+대시보드는 http://localhost:3000/d/indexer 에서 볼 수 있다. `docker kill rust-indexer-indexer-1`로 하나를 죽이면 10초쯤 뒤에 다른 인스턴스가 이어받는다. 어떤 이벤트를 저장할지는 `docker/indexer.yaml`에서 바꾼다.
+
 ## 장애 처리
 
 ### 비정상 종료

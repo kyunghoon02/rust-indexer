@@ -1,4 +1,4 @@
-use std::{path::Path, time::Duration};
+use std::{net::SocketAddr, path::Path, time::Duration};
 
 use alloy::primitives::Address;
 use anyhow::{Context, Result, bail};
@@ -20,6 +20,8 @@ pub struct Config {
     pub engine: EngineSection,
     /// Share the stream with other instances that have the same config.
     pub cluster: Option<ClusterSection>,
+    /// Serve metrics for Prometheus.
+    pub metrics: Option<MetricsSection>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -197,6 +199,12 @@ impl Default for ClusterSection {
     }
 }
 
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MetricsSection {
+    pub listen: SocketAddr,
+}
+
 impl From<ClusterSection> for SharedConfig {
     fn from(section: ClusterSection) -> Self {
         Self {
@@ -280,17 +288,33 @@ mod tests {
         assert_eq!(Finality::from(finality), Finality::Finalized);
     }
 
+    /// The example with one of its optional sections turned on.
+    fn example_with(section: &str) -> Config {
+        let start = EXAMPLE.find(&format!("# {section}:")).unwrap();
+        let (rest, section) = EXAMPLE.split_at(start);
+        let section = section.split("\n\n").next().unwrap();
+        let section: Vec<_> = section.lines().map(|line| &line[2..]).collect();
+        Config::parse(&format!("{rest}{}", section.join("\n")), env).unwrap()
+    }
+
     #[test]
-    fn example_cluster_section_shows_the_defaults() {
-        assert!(Config::parse(EXAMPLE, env).unwrap().cluster.is_none());
-        let (rest, section) = EXAMPLE.split_once("# cluster:").unwrap();
-        let section = section.replace("\n# ", "\n");
-        let text = format!("{rest}cluster:{section}");
-        let cluster = Config::parse(&text, env).unwrap().cluster.unwrap();
-        let shown = SharedConfig::from(cluster);
+    fn optional_sections_of_the_example_are_valid() {
+        let config = Config::parse(EXAMPLE, env).unwrap();
+        assert!(config.cluster.is_none() && config.metrics.is_none());
+
+        assert!(example_with("metrics").metrics.is_some());
+        let shown = SharedConfig::from(example_with("cluster").cluster.unwrap());
         let default = SharedConfig::from(ClusterSection::default());
         assert_eq!(shown.segment_size, default.segment_size);
         assert_eq!(shown.lease, default.lease);
+    }
+
+    #[test]
+    fn docker_config_is_valid() {
+        let text = include_str!("../../../docker/indexer.yaml");
+        let config = Config::parse(text, env).unwrap();
+        assert!(config.cluster.is_some());
+        assert!(config.metrics.is_some());
     }
 
     #[test]

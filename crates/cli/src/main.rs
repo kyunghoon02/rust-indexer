@@ -1,6 +1,7 @@
 mod config;
+mod metrics;
 
-use std::path::PathBuf;
+use std::{io::IsTerminal, path::PathBuf};
 
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
@@ -34,6 +35,7 @@ async fn main() -> Result<()> {
         .with_env_filter(
             EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info,sqlx=warn")),
         )
+        .with_ansi(std::io::stderr().is_terminal())
         .with_writer(std::io::stderr)
         .init();
 
@@ -43,6 +45,10 @@ async fn main() -> Result<()> {
 }
 
 async fn run(config: Config) -> Result<()> {
+    if let Some(section) = &config.metrics {
+        metrics::serve(section.listen).context("could not serve metrics")?;
+        info!(address = %section.listen, "serving metrics");
+    }
     let SourceConfig::Evm {
         rpc_url,
         chain_id,

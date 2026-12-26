@@ -1,6 +1,10 @@
-use std::{future::Future, time::Duration};
+use std::{
+    future::Future,
+    time::{Duration, Instant},
+};
 
 use futures::{StreamExt, TryStreamExt, stream};
+use metrics::{counter, gauge, histogram};
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
 
@@ -54,6 +58,18 @@ struct Job<'a, K> {
     sink: &'a K,
     start: u64,
     end: Option<u64>,
+    /// Whether the sink's cursor is that of the stream, not of a segment.
+    is_stream: bool,
+}
+
+impl<K> Job<'_, K> {
+    fn report(&self, progress: &Progress) {
+        if self.is_stream
+            && let Some(cursor) = progress.cursor
+        {
+            gauge!("indexer_committed_block").set(cursor.number as f64);
+        }
+    }
 }
 
 pub struct Engine<S, P, K> {
@@ -108,6 +124,7 @@ where
             sink: &self.sink,
             start: self.config.start_block,
             end: self.config.end_block,
+            is_stream: true,
         };
         self.run_job(&job, shutdown).await
     }
@@ -132,7 +149,9 @@ where
                 end_block,
                 finalized: heads.finalized.map(|finalized| finalized.min(heads.head)),
             };
-            let Some(lease) = self.sink.acquire(backlog).await? else {
+            let lease = self.sink.acquire(backlog).await?;
+            report_task(lease.as_ref().map(Lease::task));
+            let Some(lease) = lease else {
                 debug!("other instances are doing all the work, waiting");
                 self.pause(shutdown).await;
                 continue;
@@ -151,6 +170,7 @@ where
                 sink: &lease,
                 start,
                 end,
+                is_stream: matches!(task, Task::Follow { .. }),
             };
             // If the lease is lost, this may interrupt a commit. That is safe,
             // since the commit cannot succeed any more.
@@ -160,6 +180,7 @@ where
             };
             if matches!(result, Err(EngineError::Sink(SinkError::LeaseLost))) {
                 warn!("another instance has taken over this task");
+                counter!("indexer_leases_lost_total").increment(1);
                 continue;
             }
             // Otherwise others only have to wait until it expires.
@@ -182,7 +203,9 @@ where
             biased;
             () = shutdown.cancelled() => Ok(None),
             heads = self.retry(|| self.source.heads()) => {
-                heads.map(Some).map_err(EngineError::Head)
+                let heads = heads.map_err(EngineError::Head)?;
+                gauge!("indexer_head_block").set(heads.head as f64);
+                Ok(Some(heads))
             }
         }
     }
@@ -197,6 +220,7 @@ where
             Some(block) => info!(block = block.number, "resuming after committed block"),
             None => info!(block = job.start, "nothing committed yet"),
         }
+        job.report(&progress);
 
         loop {
             let Some(heads) = self.heads(shutdown).await? else {
@@ -290,6 +314,7 @@ where
                 finalized: finalized.max(progress.finalized),
             };
             let count = records.len();
+            let started = Instant::now();
             job.sink
                 .commit(Commit {
                     previous: progress.cursor,
@@ -300,6 +325,10 @@ where
                 })
                 .await?;
             *progress = next;
+            histogram!("indexer_commit_seconds").record(started.elapsed());
+            counter!("indexer_blocks_total").increment(chunk.range.to - chunk.range.from + 1);
+            counter!("indexer_records_total").increment(count as u64);
+            job.report(progress);
             info!(blocks = %chunk.range, records = count, "committed");
         }
     }
@@ -379,6 +408,8 @@ where
             })
             .await?;
         progress.cursor = ancestor;
+        counter!("indexer_reorgs_total").increment(1);
+        job.report(progress);
         warn!(
             blocks = %BlockRange { from: first_removed, to: cursor.number },
             "chain reorganized, rolled back"
@@ -438,6 +469,7 @@ where
                     } else if blocks > 1 {
                         self.batch.failed(blocks);
                     }
+                    gauge!("indexer_batch_blocks").set(self.batch.get() as f64);
                     chunks.push(chunk);
                     if want.to == range.to {
                         return Ok(chunks);
@@ -465,6 +497,7 @@ where
             match operation().await {
                 Err(SourceError::Transient(error)) if attempt < self.config.max_retries => {
                     attempt += 1;
+                    counter!("indexer_source_retries_total").increment(1);
                     warn!(attempt, ?delay, %error, "source request failed, retrying");
                     tokio::time::sleep(delay).await;
                     delay = (delay * 2).min(MAX_BACKOFF);
@@ -472,6 +505,19 @@ where
                 result => return result,
             }
         }
+    }
+}
+
+/// Sets the gauge of the current task to 1 and the others to 0.
+fn report_task(task: Option<Task>) {
+    let current = match task {
+        Some(Task::Backfill(_)) => "backfill",
+        Some(Task::Follow { .. }) => "follow",
+        None => "idle",
+    };
+    for name in ["backfill", "follow", "idle"] {
+        let value = if name == current { 1.0 } else { 0.0 };
+        gauge!("indexer_task", "task" => name).set(value);
     }
 }
 
