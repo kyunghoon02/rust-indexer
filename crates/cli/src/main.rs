@@ -46,6 +46,7 @@ async fn main() -> Result<()> {
 }
 
 async fn run(config: Config) -> Result<()> {
+    let shutdown = shutdown_on_signal()?;
     if let Some(section) = &config.metrics {
         metrics::serve(section.listen).context("could not serve metrics")?;
         info!(address = %section.listen, "serving metrics");
@@ -83,16 +84,6 @@ async fn run(config: Config) -> Result<()> {
     let tables = processor.tables().to_vec();
 
     let engine = config.engine.build(start_block, end_block);
-    let shutdown = CancellationToken::new();
-    tokio::spawn({
-        let shutdown = shutdown.clone();
-        async move {
-            if tokio::signal::ctrl_c().await.is_ok() {
-                info!("shutting down");
-                shutdown.cancel();
-            }
-        }
-    });
 
     let outcome = match config.sink {
         SinkConfig::Postgres { url } => {
@@ -135,4 +126,34 @@ async fn run(config: Config) -> Result<()> {
         Outcome::Stopped => info!("stopped; run again to resume"),
     }
     Ok(())
+}
+
+/// Cancelled on Ctrl+C, and on the SIGTERM that Docker and Kubernetes send.
+fn shutdown_on_signal() -> Result<CancellationToken> {
+    // As the first process of a container, the indexer would otherwise ignore
+    // the signal until it is killed.
+    #[cfg(unix)]
+    let mut sigterm = {
+        use tokio::signal::unix::{SignalKind, signal};
+        signal(SignalKind::terminate()).context("could not listen for SIGTERM")?
+    };
+    let terminated = async move {
+        #[cfg(unix)]
+        sigterm.recv().await;
+        #[cfg(not(unix))]
+        std::future::pending::<()>().await;
+    };
+    let shutdown = CancellationToken::new();
+    tokio::spawn({
+        let shutdown = shutdown.clone();
+        async move {
+            tokio::select! {
+                Ok(()) = tokio::signal::ctrl_c() => {}
+                () = terminated => {}
+            }
+            info!("shutting down");
+            shutdown.cancel();
+        }
+    });
+    Ok(shutdown)
 }

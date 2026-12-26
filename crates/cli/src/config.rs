@@ -338,11 +338,15 @@ mod tests {
     }
 
     #[test]
-    fn docker_config_is_valid() {
-        let text = include_str!("../../../docker/indexer.yaml");
-        let config = Config::parse(text, env).unwrap();
-        assert!(config.cluster.is_some());
-        assert!(config.metrics.is_some());
+    fn configs_for_docker_and_kubernetes_are_valid() {
+        for text in [
+            include_str!("../../../docker/indexer.yaml"),
+            include_str!("../../../k8s/base/indexer.yaml"),
+        ] {
+            let config = Config::parse(text, env).unwrap();
+            assert!(config.cluster.is_some());
+            assert!(config.metrics.is_some());
+        }
     }
 
     #[test]

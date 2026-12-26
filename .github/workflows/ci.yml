@@ -51,3 +51,17 @@ jobs:
       - name: Show service logs
         if: failure()
         run: docker compose --profile test logs
+
+  kubernetes:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: kind create cluster --wait 60s
+      # The API server checks the manifests without starting anything.
+      - run: |
+          echo "ETH_RPC_URL=http://localhost" > k8s/local/secret.env
+          kubectl create -f k8s/local/namespace.yaml
+          kubectl apply --dry-run=server -k k8s/local
