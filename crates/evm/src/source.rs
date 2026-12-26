@@ -1,7 +1,7 @@
 use std::{
     collections::{HashMap, HashSet},
     future::Future,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use alloy::{
@@ -20,6 +20,7 @@ use futures::future::try_join_all;
 use indexer_core::{
     AdaptiveSize, BlockHash, BlockRange, BlockRef, Chunk, Heads, Source, SourceError,
 };
+use metrics::{counter, histogram};
 use tokio::sync::Semaphore;
 use tracing::{debug, warn};
 
@@ -160,10 +161,14 @@ impl EvmSource {
             .await
             .expect("the semaphore is never closed");
         self.throttle.ready().await;
+        let started = Instant::now();
         let result = match tokio::time::timeout(REQUEST_TIMEOUT, request).await {
             Ok(result) => result.map_err(Failure::Rpc),
             Err(_) => Err(Failure::Timeout),
         };
+        histogram!("indexer_rpc_seconds").record(started.elapsed());
+        let outcome = result.as_ref().map_or_else(Failure::label, |_| "ok");
+        counter!("indexer_rpc_requests_total", "result" => outcome).increment(1);
         match &result {
             Ok(_) => self.throttle.succeeded(),
             Err(failure) if failure.is_rate_limit() => self.throttle.limited(),
@@ -434,6 +439,7 @@ impl EvmSource {
                     logs = missing.len(),
                     "node left out logs, recovered them from receipts"
                 );
+                counter!("indexer_recovered_logs_total").increment(missing.len() as u64);
                 logs.extend(missing);
             }
         }
@@ -604,6 +610,17 @@ impl std::fmt::Display for Failure {
 }
 
 impl Failure {
+    /// Kind of failure, for metrics.
+    fn label(&self) -> &'static str {
+        if self.is_rate_limit() {
+            "rate_limited"
+        } else if self.is_outage() {
+            "outage"
+        } else {
+            "refused"
+        }
+    }
+
     /// The same request may work later.
     fn is_transient(&self) -> bool {
         match self {

@@ -8,6 +8,7 @@ use std::{
 
 use async_trait::async_trait;
 use indexer_core::*;
+use metrics_util::debugging::{DebugValue, DebuggingRecorder};
 
 /// SplitMix64, so that a failing seed can be replayed.
 struct Rng(u64);
@@ -490,6 +491,51 @@ async fn follows_the_head_and_replaces_reorganized_blocks() {
         shutdown.cancel();
     });
     assert_eq!(outcome.unwrap(), Outcome::Stopped);
+}
+
+#[test]
+fn metrics_match_what_was_stored() {
+    let recorder = DebuggingRecorder::new();
+    let snapshotter = recorder.snapshotter();
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .start_paused(true)
+        .build()
+        .unwrap();
+    // The recorder is set per thread, which this runtime never leaves.
+    metrics::with_local_recorder(&recorder, || {
+        runtime.block_on(async {
+            let (source, sink) = (FakeSource::with_finalized(110, 105), MemorySink::default());
+            source.failures.lock().unwrap().insert(100, 2);
+            run(&source, &sink, config(Some(110))).await.unwrap();
+            source.edit(|chain| chain.reorg(4, 6));
+            run(&source, &sink, config(Some(112))).await.unwrap();
+        });
+    });
+
+    let values: HashMap<String, f64> = snapshotter
+        .snapshot()
+        .into_vec()
+        .into_iter()
+        .filter_map(|(key, _, _, value)| {
+            let value = match value {
+                DebugValue::Counter(value) => value as f64,
+                DebugValue::Gauge(value) => value.into_inner(),
+                DebugValue::Histogram(_) => return None,
+            };
+            Some((key.key().name().to_owned(), value))
+        })
+        .collect();
+    for (name, expected) in [
+        // 100..=110, then 107..=112 again after the reorg.
+        ("indexer_blocks_total", 17.0),
+        ("indexer_reorgs_total", 1.0),
+        ("indexer_source_retries_total", 2.0),
+        ("indexer_committed_block", 112.0),
+        ("indexer_head_block", 112.0),
+    ] {
+        assert_eq!(values.get(name), Some(&expected), "{name}");
+    }
 }
 
 #[tokio::test(start_paused = true)]

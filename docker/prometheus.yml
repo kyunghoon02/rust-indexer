@@ -1,0 +1,11 @@
+global:
+  scrape_interval: 5s
+
+scrape_configs:
+  - job_name: indexer
+    # Finds every container that `--scale indexer=N` starts.
+    dns_sd_configs:
+      - names: [indexer]
+        type: A
+        port: 9100
+        refresh_interval: 5s
