@@ -4,6 +4,7 @@ use alloy::primitives::Address;
 use anyhow::{Context, Result, bail};
 use indexer_core::EngineConfig;
 use indexer_evm::{EventConfig, Finality, Verification};
+use indexer_postgres::SharedConfig;
 use serde::Deserialize;
 use serde_yaml_ng::Value;
 
@@ -17,6 +18,8 @@ pub struct Config {
     pub sink: SinkConfig,
     #[serde(default)]
     pub engine: EngineSection,
+    /// Share the stream with other instances that have the same config.
+    pub cluster: Option<ClusterSection>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -178,6 +181,31 @@ impl EngineSection {
     }
 }
 
+#[derive(Debug, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ClusterSection {
+    segment_size: u64,
+    lease_seconds: u64,
+}
+
+impl Default for ClusterSection {
+    fn default() -> Self {
+        Self {
+            segment_size: 50_000,
+            lease_seconds: 30,
+        }
+    }
+}
+
+impl From<ClusterSection> for SharedConfig {
+    fn from(section: ClusterSection) -> Self {
+        Self {
+            segment_size: section.segment_size,
+            lease: Duration::from_secs(section.lease_seconds),
+        }
+    }
+}
+
 impl Config {
     pub fn load(path: &Path) -> Result<Self> {
         let text = std::fs::read_to_string(path)
@@ -250,6 +278,19 @@ mod tests {
         assert_eq!(events[1].contracts.len(), 2);
         assert_eq!(EvmEvents::new(&events).unwrap().filters().len(), 3);
         assert_eq!(Finality::from(finality), Finality::Finalized);
+    }
+
+    #[test]
+    fn example_cluster_section_shows_the_defaults() {
+        assert!(Config::parse(EXAMPLE, env).unwrap().cluster.is_none());
+        let (rest, section) = EXAMPLE.split_once("# cluster:").unwrap();
+        let section = section.replace("\n# ", "\n");
+        let text = format!("{rest}cluster:{section}");
+        let cluster = Config::parse(&text, env).unwrap().cluster.unwrap();
+        let shown = SharedConfig::from(cluster);
+        let default = SharedConfig::from(ClusterSection::default());
+        assert_eq!(shown.segment_size, default.segment_size);
+        assert_eq!(shown.lease, default.lease);
     }
 
     #[test]

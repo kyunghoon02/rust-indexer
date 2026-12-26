@@ -1,9 +1,12 @@
+use std::time::Duration;
+
 use async_trait::async_trait;
 
 use crate::{
     error::{ProcessError, SinkError, SourceError},
     types::{
-        BlockHash, BlockRange, BlockRef, Chunk, Commit, Heads, Progress, Record, Rollback, Table,
+        Backlog, BlockHash, BlockRange, BlockRef, Chunk, Commit, Heads, Progress, Record, Rollback,
+        Table, Task,
     },
 };
 
@@ -51,4 +54,31 @@ pub trait Sink: Send + Sync {
     /// Deletes records and checkpoints after `rollback.to` and moves the cursor
     /// there atomically, with the same conflict check as [`Sink::commit`].
     async fn rollback(&self, rollback: Rollback) -> Result<(), SinkError>;
+}
+
+/// Hands out the work of one stream to several instances.
+#[async_trait]
+pub trait Coordinator: Send + Sync {
+    type Lease: Lease;
+
+    /// Returns `None` if other instances are busy with all there is to do.
+    async fn acquire(&self, backlog: Backlog) -> Result<Option<Self::Lease>, SinkError>;
+}
+
+/// The exclusive right to work on one [`Task`], and the sink for it.
+///
+/// It expires unless it is renewed, so that others can continue the task from
+/// its last commit if this instance dies. All writes must fail with
+/// [`SinkError::LeaseLost`] once another instance has the task.
+#[async_trait]
+pub trait Lease: Sink {
+    fn task(&self) -> Task;
+
+    /// Time after which the lease expires if it is not renewed.
+    fn duration(&self) -> Duration;
+
+    async fn renew(&self) -> Result<(), SinkError>;
+
+    /// Gives the task back early, finished or not.
+    async fn release(&self) -> Result<(), SinkError>;
 }

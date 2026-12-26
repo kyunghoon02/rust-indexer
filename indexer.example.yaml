@@ -49,3 +49,11 @@ engine:
   max_batch_size: 2000
   # Requests for this many batches run at the same time.
   concurrency: 4
+
+# Uncomment to run several instances with this same file. They split old blocks
+# between them, and one takes over if another dies.
+# cluster:
+#   # Blocks that one instance works on at a time.
+#   segment_size: 50000
+#   # Others take over after hearing nothing from an instance for this long.
+#   lease_seconds: 30

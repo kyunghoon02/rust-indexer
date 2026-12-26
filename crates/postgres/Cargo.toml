@@ -12,6 +12,7 @@ workspace = true
 async-trait.workspace = true
 indexer-core.workspace = true
 sqlx.workspace = true
+tracing.workspace = true
 
 [dev-dependencies]
 tokio.workspace = true

@@ -75,6 +75,7 @@ fn record(number: u64, log_index: u64) -> Record {
 fn commit(previous: Option<u64>, cursor: u64, records: Vec<Record>) -> Commit {
     Commit {
         previous: previous.map(block),
+        parent_hash: block(previous.unwrap_or(0)).hash,
         cursor: block(cursor),
         finalized: None,
         records,

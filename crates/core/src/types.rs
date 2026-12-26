@@ -124,6 +124,8 @@ pub struct Commit {
     /// The cursor this commit builds on. A sink must reject the commit if its
     /// stored cursor differs, which stops two processes sharing one stream.
     pub previous: Option<BlockRef>,
+    /// Parent hash of the first block. Equals the hash of `previous`, if any.
+    pub parent_hash: BlockHash,
     pub cursor: BlockRef,
     /// New value of [`Progress::finalized`].
     pub finalized: Option<u64>,
@@ -137,4 +139,30 @@ pub struct Rollback {
     pub previous: BlockRef,
     /// The checkpoint to return to, or `None` to empty the stream.
     pub to: Option<BlockRef>,
+}
+
+/// What an instance needs to know to pick its next [`Task`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Backlog {
+    pub start_block: u64,
+    pub end_block: Option<u64>,
+    /// Blocks up to here are final and can be fetched.
+    pub finalized: Option<u64>,
+}
+
+impl Backlog {
+    /// Last block that is both final and wanted.
+    pub fn limit(&self) -> Option<u64> {
+        let end = self.end_block.unwrap_or(u64::MAX);
+        self.finalized.map(|finalized| finalized.min(end))
+    }
+}
+
+/// A part of a stream that one instance works on at a time.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Task {
+    /// A segment of final blocks, independent of all others.
+    Backfill(BlockRange),
+    /// Everything after the committed blocks, up to a block or forever.
+    Follow { until: Option<u64> },
 }

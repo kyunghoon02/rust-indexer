@@ -7,8 +7,8 @@ use tracing::{debug, info, warn};
 use crate::{
     adaptive::AdaptiveSize,
     error::{EngineError, SinkError, SourceError},
-    traits::{Processor, Sink, Source},
-    types::{BlockRange, BlockRef, Chunk, Commit, Heads, Progress, Rollback},
+    traits::{Coordinator, Lease, Processor, Sink, Source},
+    types::{Backlog, BlockRange, BlockRef, Chunk, Commit, Heads, Progress, Rollback, Task},
 };
 
 const MAX_BACKOFF: Duration = Duration::from_secs(30);
@@ -49,6 +49,13 @@ enum Tip {
     Unknown,
 }
 
+/// Blocks to index into one sink.
+struct Job<'a, K> {
+    sink: &'a K,
+    start: u64,
+    end: Option<u64>,
+}
+
 pub struct Engine<S, P, K> {
     source: S,
     processor: P,
@@ -61,8 +68,9 @@ impl<S, P, K> Engine<S, P, K>
 where
     S: Source,
     P: Processor<S::Item>,
-    K: Sink,
 {
+    /// `sink` is a [`Sink`] to use with [`Self::run`], or a [`Coordinator`] to
+    /// use with [`Self::run_shared`].
     pub fn new(
         source: S,
         processor: P,
@@ -92,28 +100,115 @@ where
 
     /// Indexes from the stored cursor until `end_block`, shutdown, or an error.
     /// It is always safe to call again afterwards, in this process or another.
-    pub async fn run(&self, shutdown: &CancellationToken) -> Result<Outcome, EngineError> {
-        let mut progress = self.sink.load().await?;
+    pub async fn run(&self, shutdown: &CancellationToken) -> Result<Outcome, EngineError>
+    where
+        K: Sink,
+    {
+        let job = Job {
+            sink: &self.sink,
+            start: self.config.start_block,
+            end: self.config.end_block,
+        };
+        self.run_job(&job, shutdown).await
+    }
+
+    /// Like [`Self::run`], but shares the work with all other instances that
+    /// call this for the same stream, and takes over from those that die.
+    pub async fn run_shared(&self, shutdown: &CancellationToken) -> Result<Outcome, EngineError>
+    where
+        K: Coordinator,
+    {
+        let EngineConfig {
+            start_block,
+            end_block,
+            ..
+        } = self.config;
+        loop {
+            let Some(heads) = self.heads(shutdown).await? else {
+                return Ok(Outcome::Stopped);
+            };
+            let backlog = Backlog {
+                start_block,
+                end_block,
+                finalized: heads.finalized.map(|finalized| finalized.min(heads.head)),
+            };
+            let Some(lease) = self.sink.acquire(backlog).await? else {
+                debug!("other instances are doing all the work, waiting");
+                self.pause(shutdown).await;
+                continue;
+            };
+
+            let task = lease.task();
+            match task {
+                Task::Backfill(blocks) => info!(%blocks, "working on a segment"),
+                Task::Follow { .. } => info!("following the chain"),
+            }
+            let (start, end) = match task {
+                Task::Backfill(range) => (range.from, Some(range.to)),
+                Task::Follow { until } => (start_block, until),
+            };
+            let job = Job {
+                sink: &lease,
+                start,
+                end,
+            };
+            // If the lease is lost, this may interrupt a commit. That is safe,
+            // since the commit cannot succeed any more.
+            let result = tokio::select! {
+                result = self.run_job(&job, shutdown) => result,
+                lost = keep_alive(&lease) => Err(lost.into()),
+            };
+            if matches!(result, Err(EngineError::Sink(SinkError::LeaseLost))) {
+                warn!("another instance has taken over this task");
+                continue;
+            }
+            // Otherwise others only have to wait until it expires.
+            if let Err(error) = lease.release().await {
+                warn!(%error, "could not release the lease");
+            }
+            match (result?, task) {
+                (Outcome::Stopped, _) => return Ok(Outcome::Stopped),
+                (Outcome::Completed, Task::Follow { until }) if until == end_block => {
+                    return Ok(Outcome::Completed);
+                }
+                (Outcome::Completed, _) => {}
+            }
+        }
+    }
+
+    /// Returns `None` on shutdown.
+    async fn heads(&self, shutdown: &CancellationToken) -> Result<Option<Heads>, EngineError> {
+        tokio::select! {
+            biased;
+            () = shutdown.cancelled() => Ok(None),
+            heads = self.retry(|| self.source.heads()) => {
+                heads.map(Some).map_err(EngineError::Head)
+            }
+        }
+    }
+
+    async fn run_job(
+        &self,
+        job: &Job<'_, impl Sink>,
+        shutdown: &CancellationToken,
+    ) -> Result<Outcome, EngineError> {
+        let mut progress = job.sink.load().await?;
         match progress.cursor {
             Some(block) => info!(block = block.number, "resuming after committed block"),
-            None => info!(block = self.config.start_block, "starting new stream"),
+            None => info!(block = job.start, "nothing committed yet"),
         }
 
         loop {
-            let heads = tokio::select! {
-                biased;
-                () = shutdown.cancelled() => return Ok(Outcome::Stopped),
-                heads = self.retry(|| self.source.heads()) => heads.map_err(EngineError::Head)?,
+            let Some(heads) = self.heads(shutdown).await? else {
+                return Ok(Outcome::Stopped);
             };
-            let next = progress
-                .cursor
-                .map_or(self.config.start_block, |block| block.number + 1);
-            let end = self.config.end_block;
+            let next = progress.cursor.map_or(job.start, |block| block.number + 1);
+            let end = job.end;
             let to = end.map_or(heads.head, |end| end.min(heads.head));
 
             let intact = if next <= to {
                 let range = BlockRange { from: next, to };
-                self.index(range, heads.finalized, &mut progress, shutdown)
+                self.index(job, range, heads.finalized, &mut progress, shutdown)
                     .await?
             } else {
                 // Nothing new. The committed tip may still have been replaced
@@ -132,7 +227,7 @@ where
             };
 
             if !intact {
-                self.recover(&mut progress, shutdown).await?;
+                self.recover(job, &mut progress, shutdown).await?;
             }
             if shutdown.is_cancelled() {
                 return Ok(Outcome::Stopped);
@@ -144,6 +239,7 @@ where
     /// longer links to the committed block.
     async fn index(
         &self,
+        job: &Job<'_, impl Sink>,
         range: BlockRange,
         finalized: Option<u64>,
         progress: &mut Progress,
@@ -194,9 +290,10 @@ where
                 finalized: finalized.max(progress.finalized),
             };
             let count = records.len();
-            self.sink
+            job.sink
                 .commit(Commit {
                     previous: progress.cursor,
+                    parent_hash: chunk.parent_hash,
                     cursor: chunk.last,
                     finalized: next.finalized,
                     records,
@@ -237,13 +334,14 @@ where
     /// Rolls back to the newest checkpoint that is still canonical.
     async fn recover(
         &self,
+        job: &Job<'_, impl Sink>,
         progress: &mut Progress,
         shutdown: &CancellationToken,
     ) -> Result<(), EngineError> {
         let Some(cursor) = progress.cursor else {
             return Ok(());
         };
-        let checkpoints = self.sink.checkpoints().await?;
+        let checkpoints = job.sink.checkpoints().await?;
         if checkpoints.first() != Some(&cursor) {
             return Err(
                 SinkError::Invalid("stored checkpoints do not match the cursor".into()).into(),
@@ -264,7 +362,7 @@ where
             self.pause(shutdown).await;
             return Ok(());
         }
-        let first_removed = ancestor.map_or(self.config.start_block, |block| block.number + 1);
+        let first_removed = ancestor.map_or(job.start, |block| block.number + 1);
         if let Some(finalized) = progress.finalized
             && first_removed <= finalized
         {
@@ -274,7 +372,7 @@ where
             });
         }
 
-        self.sink
+        job.sink
             .rollback(Rollback {
                 previous: cursor,
                 to: ancestor,
@@ -373,6 +471,19 @@ where
                 }
                 result => return result,
             }
+        }
+    }
+}
+
+/// Renews the lease until it is lost.
+async fn keep_alive(lease: &impl Lease) -> SinkError {
+    loop {
+        tokio::time::sleep(lease.duration() / 3).await;
+        match lease.renew().await {
+            Ok(()) => {}
+            Err(SinkError::LeaseLost) => return SinkError::LeaseLost,
+            // The storage checks the lease on every write, so continuing is safe.
+            Err(error) => warn!(%error, "could not renew the lease"),
         }
     }
 }
