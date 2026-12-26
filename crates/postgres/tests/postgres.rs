@@ -7,16 +7,6 @@ use indexer_core::*;
 use indexer_postgres::{PostgresSink, PostgresSinkConfig};
 use sqlx::{AssertSqlSafe, PgPool};
 
-const COLUMNS: &[Column] = &[
-    Column {
-        name: "owner",
-        ty: ColumnType::Bytes,
-    },
-    Column {
-        name: "amount",
-        ty: ColumnType::Uint256,
-    },
-];
 const U256_MAX: &str =
     "115792089237316195423570985008687907853269984665640564039457584007913129639935";
 
@@ -24,22 +14,43 @@ fn url() -> String {
     std::env::var("TEST_DATABASE_URL").expect("TEST_DATABASE_URL must be set")
 }
 
+fn column(name: &str, ty: ColumnType) -> Column {
+    Column {
+        name: name.into(),
+        ty,
+    }
+}
+
+/// The stream's first table has the name of the stream.
+fn tables(config: &PostgresSinkConfig) -> Vec<Table> {
+    let table = |name: String| Table {
+        name,
+        columns: vec![
+            column("owner", ColumnType::Bytes),
+            column("amount", ColumnType::Int256),
+        ],
+    };
+    vec![
+        table(config.stream.clone()),
+        table(format!("{}_b", config.stream)),
+    ]
+}
+
 fn config(test: &str) -> PostgresSinkConfig {
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap()
         .as_nanos();
-    let name = format!("{test}_{nanos}");
+    let stream = format!("{test}_{nanos}");
     PostgresSinkConfig {
         url: url(),
-        stream: name.clone(),
-        table: name,
+        stream,
         fingerprint: "v1".into(),
     }
 }
 
 async fn connect(config: &PostgresSinkConfig) -> Result<PostgresSink, SinkError> {
-    PostgresSink::connect(config.clone(), COLUMNS).await
+    PostgresSink::connect(config.clone(), tables(config)).await
 }
 
 fn block(number: u64) -> BlockRef {
@@ -53,10 +64,11 @@ fn block(number: u64) -> BlockRef {
 
 fn record(number: u64, log_index: u64) -> Record {
     Record {
+        table: 0,
         block: block(number),
         tx_hash: [3; 32],
         log_index,
-        values: vec![Value::Bytes(vec![4; 20]), Value::Uint256(U256_MAX.into())],
+        values: vec![Value::Bytes(vec![4; 20]), Value::Int256(U256_MAX.into())],
     }
 }
 
@@ -70,14 +82,15 @@ fn commit(previous: Option<u64>, cursor: u64, records: Vec<Record>) -> Commit {
 }
 
 async fn count(config: &PostgresSinkConfig) -> i64 {
+    count_in(&config.stream).await
+}
+
+async fn count_in(table: &str) -> i64 {
     let pool = PgPool::connect(&url()).await.unwrap();
-    sqlx::query_scalar(AssertSqlSafe(format!(
-        "SELECT count(*) FROM {}",
-        config.table
-    )))
-    .fetch_one(&pool)
-    .await
-    .unwrap()
+    sqlx::query_scalar(AssertSqlSafe(format!("SELECT count(*) FROM {table}")))
+        .fetch_one(&pool)
+        .await
+        .unwrap()
 }
 
 #[tokio::test]
@@ -99,7 +112,7 @@ async fn stores_rows_and_resumes_from_the_cursor() {
     type Row = (i64, Vec<u8>, i64, Vec<u8>, String);
     let rows: Vec<Row> = sqlx::query_as(AssertSqlSafe(format!(
         "SELECT block_number, block_hash, log_index, owner, amount::text FROM {} ORDER BY log_index",
-        config.table
+        config.stream
     )))
     .fetch_all(&pool)
     .await
@@ -142,7 +155,7 @@ async fn sink_stays_usable_after_an_aborted_copy() {
     // More failures than pooled connections, so a stuck one would be noticed.
     for _ in 0..5 {
         let mut bad = record(1, 1);
-        bad.values[1] = Value::Uint256("1\t2".into());
+        bad.values[1] = Value::Int256("1\t2".into());
         let error = sink
             .commit(commit(None, 1, vec![record(1, 0), bad]))
             .await
@@ -196,12 +209,22 @@ async fn refuses_changed_streams_and_foreign_tables() {
     let error = connect(&changed).await.err().unwrap();
     assert!(matches!(error, SinkError::Invalid(_)), "{error}");
 
+    let error = PostgresSink::connect(config.clone(), tables(&config)[..1].to_vec())
+        .await
+        .err()
+        .unwrap();
+    assert!(matches!(error, SinkError::Invalid(_)), "{error}");
+
     let thief = PostgresSinkConfig {
-        stream: "thief".into(),
+        stream: format!("{}_thief", config.stream),
         ..config.clone()
     };
-    let error = connect(&thief).await.err().unwrap().to_string();
+    // Its first table is new, but must not be left behind either.
+    let stolen = [&tables(&thief)[..1], &tables(&config)[1..]].concat();
+    let error = PostgresSink::connect(thief.clone(), stolen).await;
+    let error = error.err().unwrap().to_string();
     assert!(error.contains("already exists"), "{error}");
+    connect(&thief).await.unwrap();
 }
 
 #[tokio::test]
@@ -270,4 +293,151 @@ async fn checkpoints_older_than_the_newest_final_one_are_dropped() {
     .await
     .unwrap();
     assert_eq!(sink.checkpoints().await.unwrap(), [block(50)]);
+}
+
+#[tokio::test]
+#[ignore = "needs TEST_DATABASE_URL"]
+async fn all_tables_of_a_stream_change_together() {
+    let config = config("multi");
+    let other = format!("{}_b", config.stream);
+    let sink = connect(&config).await.unwrap();
+    let in_other = |number, log_index| Record {
+        table: 1,
+        ..record(number, log_index)
+    };
+    let mixed = [record(1, 0), in_other(1, 1), record(2, 0), in_other(2, 1)];
+    sink.commit(commit(None, 1, mixed[..2].to_vec()))
+        .await
+        .unwrap();
+    sink.commit(commit(Some(1), 2, mixed[2..].to_vec()))
+        .await
+        .unwrap();
+    assert_eq!((count(&config).await, count_in(&other).await), (2, 2));
+
+    // The first table is written before the second one fails.
+    let bad = vec![record(3, 0), in_other(3, 1), in_other(3, 1)];
+    sink.commit(commit(Some(2), 3, bad)).await.unwrap_err();
+    let nowhere = Record {
+        table: 2,
+        ..record(3, 0)
+    };
+    sink.commit(commit(Some(2), 3, vec![nowhere]))
+        .await
+        .unwrap_err();
+    assert_eq!((count(&config).await, count_in(&other).await), (2, 2));
+    assert_eq!(sink.load().await.unwrap().cursor, Some(block(2)));
+
+    sink.rollback(Rollback {
+        previous: block(2),
+        to: Some(block(1)),
+    })
+    .await
+    .unwrap();
+    assert_eq!((count(&config).await, count_in(&other).await), (1, 1));
+}
+
+#[tokio::test]
+#[ignore = "needs TEST_DATABASE_URL"]
+async fn every_column_type_survives_the_round_trip() {
+    let config = config("types");
+    // Reserved words are fine as names.
+    let table = Table {
+        name: config.stream.clone(),
+        columns: vec![
+            column("from", ColumnType::Bytes),
+            column("order", ColumnType::Bool),
+            column("user", ColumnType::Int64),
+            column("limit", ColumnType::Int256),
+            column("select", ColumnType::Text),
+            column("table", ColumnType::Json),
+        ],
+    };
+    let sink = PostgresSink::connect(config.clone(), vec![table])
+        .await
+        .unwrap();
+    let text = "tab\t newline\n return\r \\N \\. \\ \"quote\" ' 한글 🦀 \u{1}";
+    let values = |sign: &str, text: &str, integer| {
+        vec![
+            Value::Bytes(vec![0, 255]),
+            Value::Bool(integer > 0),
+            Value::Int64(integer),
+            Value::Int256(format!("{sign}{U256_MAX}")),
+            Value::Text(text.into()),
+            Value::Json(r#"["1",{"a":"b\\c\n"}]"#.into()),
+        ]
+    };
+    let rows = [values("-", text, i64::MIN), values("", "", i64::MAX)];
+    let records = rows.into_iter().zip(0..).map(|(values, index)| Record {
+        values,
+        ..record(1, index)
+    });
+    sink.commit(commit(None, 1, records.collect()))
+        .await
+        .unwrap();
+
+    let pool = PgPool::connect(&url()).await.unwrap();
+    type Row = (Vec<u8>, bool, i64, String, String, String);
+    let rows: Vec<Row> = sqlx::query_as(AssertSqlSafe(format!(
+        r#"SELECT "from", "order", "user", "limit"::text, "select", "table"->1->>'a'
+           FROM {} ORDER BY log_index"#,
+        config.stream
+    )))
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    let row = |sign: &str, text: &str, integer| {
+        (
+            vec![0, 255],
+            integer > 0,
+            integer,
+            format!("{sign}{U256_MAX}"),
+            text.to_owned(),
+            "b\\c\n".to_owned(),
+        )
+    };
+    assert_eq!(rows, [row("-", text, i64::MIN), row("", "", i64::MAX)]);
+}
+
+#[tokio::test]
+#[ignore = "needs TEST_DATABASE_URL"]
+async fn databases_of_version_0_1_are_upgraded() {
+    // The metadata tables are shared, so the old ones need a schema of their own.
+    let mut config = config("upgrade");
+    let schema = config.stream.clone();
+    let pool = PgPool::connect(&url()).await.unwrap();
+    sqlx::raw_sql(AssertSqlSafe(format!(
+        "CREATE SCHEMA {schema};
+         CREATE TABLE {schema}._indexer_streams (
+             stream       text PRIMARY KEY,
+             table_name   text NOT NULL UNIQUE,
+             fingerprint  text NOT NULL,
+             block_number bigint,
+             block_hash   bytea,
+             updated_at   timestamptz NOT NULL DEFAULT now()
+         );
+         CREATE TABLE {schema}.old_table (id int);
+         INSERT INTO {schema}._indexer_streams (stream, table_name, fingerprint)
+         VALUES ('old', 'old_table', 'v0');"
+    )))
+    .execute(&pool)
+    .await
+    .unwrap();
+    config.url = format!("{}?options=-c%20search_path%3D{schema}", url());
+
+    // Twice, since upgrading must not run again.
+    for _ in 0..2 {
+        connect(&config).await.unwrap();
+    }
+    let owners: Vec<(String, String)> = sqlx::query_as(AssertSqlSafe(format!(
+        "SELECT table_name, stream FROM {schema}._indexer_tables ORDER BY table_name"
+    )))
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    let expected = [
+        ("old_table".into(), "old".into()),
+        (schema.clone(), schema.clone()),
+        (format!("{schema}_b"), schema),
+    ];
+    assert_eq!(owners, expected);
 }

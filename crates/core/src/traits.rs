@@ -3,7 +3,7 @@ use async_trait::async_trait;
 use crate::{
     error::{ProcessError, SinkError, SourceError},
     types::{
-        BlockHash, BlockRange, BlockRef, Chunk, Column, Commit, Heads, Progress, Record, Rollback,
+        BlockHash, BlockRange, BlockRef, Chunk, Commit, Heads, Progress, Record, Rollback, Table,
     },
 };
 
@@ -27,7 +27,8 @@ pub trait Source: Send + Sync {
 /// Turns source items into rows. It must be pure: the engine may process the
 /// same item again after a crash and relies on getting the same rows.
 pub trait Processor<I>: Send + Sync {
-    fn columns(&self) -> &'static [Column];
+    /// The tables that records go into.
+    fn tables(&self) -> &[Table];
 
     /// Returns `None` to skip the item.
     fn process(&self, item: &I) -> Result<Option<Record>, ProcessError>;

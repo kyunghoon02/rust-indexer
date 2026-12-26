@@ -1,9 +1,13 @@
-use std::{collections::HashSet, future::Future, time::Duration};
+use std::{
+    collections::{HashMap, HashSet},
+    future::Future,
+    time::Duration,
+};
 
 use alloy::{
     consensus::proofs::calculate_receipt_root,
     eips::{BlockId, BlockNumberOrTag},
-    primitives::{Address, B256},
+    primitives::{Address, B256, Bloom},
     providers::{DynProvider, Provider, ProviderBuilder},
     rpc::{
         client::BatchRequest,
@@ -58,13 +62,20 @@ pub enum Verification {
     Receipts,
 }
 
+/// One event of one contract.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct EventFilter {
+    pub contract: Address,
+    /// Hash of the event's signature.
+    pub topic: B256,
+}
+
 #[derive(Debug, Clone)]
 pub struct EvmSourceConfig {
     pub rpc_url: String,
     /// Checked against the node, so a wrong URL cannot mix chains.
     pub chain_id: u64,
-    pub contract: Address,
-    pub topic: B256,
+    pub events: Vec<EventFilter>,
     pub finality: Finality,
     pub verification: Verification,
     pub max_concurrent_requests: usize,
@@ -73,12 +84,17 @@ pub struct EvmSourceConfig {
     pub max_header_batch: u64,
 }
 
-/// Reads logs of one event from one contract.
+/// Reads the logs of some events.
 pub struct EvmSource {
     provider: DynProvider,
     permits: Semaphore,
     throttle: Throttle,
     batch: AdaptiveSize,
+    events: HashSet<EventFilter>,
+    contracts: HashSet<Address>,
+    topics: HashSet<B256>,
+    /// What each event alone adds to a block's bloom filter.
+    blooms: Vec<Bloom>,
     config: EvmSourceConfig,
 }
 
@@ -110,7 +126,21 @@ impl EvmSource {
                 "max_concurrent_requests is out of range".into(),
             ));
         }
+        // An empty filter would match every log of the chain.
+        if config.events.is_empty() {
+            return Err(SourceError::Fatal("there is no event to index".into()));
+        }
+        let events: HashSet<_> = config.events.iter().copied().collect();
+        let bloom = |event: &EventFilter| {
+            let mut bloom = Bloom::ZERO;
+            bloom.accrue_raw_log(event.contract, &[event.topic]);
+            bloom
+        };
         Ok(Self {
+            contracts: events.iter().map(|event| event.contract).collect(),
+            topics: events.iter().map(|event| event.topic).collect(),
+            blooms: events.iter().map(bloom).collect(),
+            events,
             provider,
             permits: Semaphore::new(config.max_concurrent_requests),
             throttle: Throttle::new(),
@@ -302,20 +332,34 @@ impl EvmSource {
 
     fn filter(&self) -> Filter {
         Filter::new()
-            .address(self.config.contract)
-            .event_signature(self.config.topic)
+            .address(self.contracts.iter().copied().collect::<Vec<_>>())
+            .event_signature(self.topics.iter().copied().collect::<Vec<_>>())
     }
 
-    fn matches(&self, log: &Log) -> bool {
-        log.address() == self.config.contract && log.topic0() == Some(&self.config.topic)
+    /// Whether [`Self::filter`] covers the log. It cannot express which event
+    /// belongs to which contract, so it also returns events of one contract
+    /// that are only wanted from another.
+    fn is_covered(&self, log: &Log) -> bool {
+        self.contracts.contains(&log.address())
+            && log
+                .topic0()
+                .is_some_and(|topic| self.topics.contains(topic))
     }
 
-    /// Whether the header's bloom filter allows for a matching log. It can be
+    fn is_wanted(&self, log: &Log) -> bool {
+        log.topic0().is_some_and(|&topic| {
+            self.events.contains(&EventFilter {
+                contract: log.address(),
+                topic,
+            })
+        })
+    }
+
+    /// Whether the header's bloom filter allows for a wanted log. It can be
     /// wrong when it says yes, never when it says no.
     fn may_contain_logs(&self, header: &Header) -> bool {
-        header
-            .logs_bloom
-            .contains_raw_log(self.config.contract, &[self.config.topic])
+        let blooms = &self.blooms;
+        blooms.iter().any(|bloom| header.logs_bloom.contains(bloom))
     }
 
     /// Rejects logs that were not asked for or that come from another fork.
@@ -337,7 +381,7 @@ impl EvmSource {
                     "log of block {number} for range {range}"
                 )));
             }
-            if !self.matches(log) {
+            if !self.is_covered(log) {
                 return Err(inconsistent(format!(
                     "log in block {number} does not match the filter"
                 )));
@@ -357,11 +401,18 @@ impl EvmSource {
 
     /// Adds the logs of blocks that the node wrongly reported as having none.
     async fn fill_gaps(&self, logs: &mut Vec<Log>, headers: &[Header]) -> Result<(), SourceError> {
-        let seen: HashSet<_> = logs.iter().filter_map(|log| log.block_number).collect();
-        if let Some(header) = headers
+        // One log of each block that has any.
+        let seen: HashMap<_, _> = logs
             .iter()
-            .find(|header| seen.contains(&header.number) && !self.may_contain_logs(header))
-        {
+            .filter_map(|log| Some((log.block_number?, log)))
+            .collect();
+        let is_uncovered = |header: &&Header| {
+            seen.get(&header.number).is_some_and(|log| {
+                let topics = &log.topics()[..1];
+                !header.logs_bloom.contains_raw_log(log.address(), topics)
+            })
+        };
+        if let Some(header) = headers.iter().find(is_uncovered) {
             // Some chains leave the filter empty, which would hide every gap.
             return Err(SourceError::Fatal(format!(
                 "the bloom filter of block {} does not cover its logs; \
@@ -371,7 +422,7 @@ impl EvmSource {
         }
         let suspects = headers
             .iter()
-            .filter(|header| !seen.contains(&header.number) && self.may_contain_logs(header));
+            .filter(|header| !seen.contains_key(&header.number) && self.may_contain_logs(header));
         for (header, missing) in try_join_all(suspects.map(|header| async move {
             Ok::<_, SourceError>((header, self.logs_from_receipts(header).await?))
         }))
@@ -435,7 +486,7 @@ impl EvmSource {
                 )));
             }
         }
-        Ok(logs.into_iter().filter(|log| self.matches(log)).collect())
+        Ok(logs.into_iter().filter(|log| self.is_wanted(log)).collect())
     }
 }
 
@@ -503,6 +554,8 @@ impl Source for EvmSource {
         if verification == Verification::Bloom {
             self.fill_gaps(&mut logs, &headers).await?;
         }
+        // Not earlier: any log shows that the node did not skip the block.
+        logs.retain(|log| self.is_wanted(log));
         logs.sort_unstable_by_key(|log| (log.block_number, log.log_index));
 
         let (first, last) = (&headers[0], &headers[headers.len() - 1]);
@@ -639,7 +692,7 @@ mod tests {
 
     use alloy::{
         consensus::{Eip658Value, Receipt, ReceiptEnvelope},
-        primitives::{Bloom, LogData},
+        primitives::LogData,
         providers::mock::{Asserter, MockTransport},
         rpc::{
             client::RpcClient,
@@ -652,9 +705,8 @@ mod tests {
     use tower::Service;
 
     use super::*;
-    use crate::Erc20Transfer;
-
     const CONTRACT: Address = Address::repeat_byte(9);
+    const TOPIC: B256 = B256::repeat_byte(8);
     const RANGE: BlockRange = BlockRange { from: 10, to: 12 };
 
     /// A node with blocks 5 to 20. Block `n` has `n % 3` transfers, each in its
@@ -687,7 +739,7 @@ mod tests {
         let log = |index: u64, address| Log {
             inner: alloy::primitives::Log {
                 address,
-                data: LogData::new_unchecked(vec![Erc20Transfer::TOPIC], vec![1].into()),
+                data: LogData::new_unchecked(vec![TOPIC], vec![1].into()),
             },
             block_hash: Some(hash(number)),
             block_number: Some(number),
@@ -760,13 +812,24 @@ mod tests {
         }
 
         fn source(&self, finality: Finality, verification: Verification) -> EvmSource {
+            self.source_of(&[(CONTRACT, TOPIC)], finality, verification)
+        }
+
+        fn source_of(
+            &self,
+            events: &[(Address, B256)],
+            finality: Finality,
+            verification: Verification,
+        ) -> EvmSource {
+            let events = events.iter();
             let client = RpcClient::new(self.clone(), true);
             let provider = ProviderBuilder::new().connect_client(client).erased();
             let config = EvmSourceConfig {
                 rpc_url: "https://rpc.example".into(),
                 chain_id: 1,
-                contract: CONTRACT,
-                topic: Erc20Transfer::TOPIC,
+                events: events
+                    .map(|&(contract, topic)| EventFilter { contract, topic })
+                    .collect(),
                 finality,
                 verification,
                 max_concurrent_requests: 2,
@@ -811,7 +874,14 @@ mod tests {
                         })
                         .flat_map(|(_, (_, receipts))| receipts)
                         .flat_map(|receipt| receipt.inner.logs().to_vec())
-                        .filter(|log| log.address() == CONTRACT)
+                        .filter(|log| {
+                            let is_listed = |list: &Value, value: Value| match list {
+                                Value::Array(list) => list.contains(&value),
+                                one => *one == value,
+                            };
+                            is_listed(&filter["address"], json!(log.address()))
+                                && is_listed(&filter["topics"][0], json!(log.topic0()))
+                        })
                         .rev()
                         .collect();
                     (state.tamper_logs)(&mut logs);
@@ -902,6 +972,59 @@ mod tests {
             assert_eq!(chunk.last.hash, BlockHash(hash(12).0));
             assert_eq!(positions(&chunk), COMPLETE, "{mode:?}");
         }
+    }
+
+    #[tokio::test]
+    async fn events_are_only_taken_from_the_contracts_they_are_wanted_from() {
+        const OTHER: B256 = B256::repeat_byte(7);
+        // The node also returns `TOPIC` from the first contract.
+        let mixed = [(Address::ZERO, OTHER), (CONTRACT, TOPIC)];
+        for finality in [Finality::Finalized, Finality::Confirmations(0)] {
+            for mode in MODES {
+                let node = Node::new();
+                let source = node.source_of(&mixed, finality, mode);
+                let chunk = source.fetch(RANGE).await.unwrap();
+                assert_eq!(positions(&chunk), COMPLETE, "{mode:?}");
+                let single = BlockRange { from: 11, to: 11 };
+                let chunk = source.fetch(single).await.unwrap();
+                assert_eq!(positions(&chunk), COMPLETE[1..], "{mode:?}");
+            }
+        }
+
+        let node = Node::new();
+        let both = [(Address::ZERO, TOPIC), (CONTRACT, TOPIC)];
+        let source = node.source_of(&both, Finality::Finalized, Verification::Bloom);
+        node.edit(|state| {
+            state.tamper_logs = |logs| logs.retain(|log| log.block_number != Some(11))
+        });
+        let chunk = source.fetch(RANGE).await.unwrap();
+        let expected = [(10, 0), (10, 1), (11, 0), (11, 1), (11, 2), (11, 3)];
+        assert_eq!(positions(&chunk), expected);
+    }
+
+    #[tokio::test]
+    async fn unwanted_logs_prove_that_a_block_was_not_skipped() {
+        const OTHER: B256 = B256::repeat_byte(7);
+        // Nothing matches, but the node returns logs that show it has the blocks.
+        let events = [(CONTRACT, OTHER), (Address::repeat_byte(6), TOPIC)];
+        let node = Node::new();
+        let source = node.source_of(&events, Finality::Finalized, Verification::Bloom);
+        // Filters full of collisions, as on a busy chain.
+        node.edit(|state| {
+            for (block, _) in state.blocks.values_mut() {
+                block.header.inner.logs_bloom = Bloom::repeat_byte(0xff);
+            }
+        });
+        let chunk = source.fetch(RANGE).await.unwrap();
+        assert_eq!(positions(&chunk), []);
+        // Only block 12 has no logs at all.
+        assert_eq!(node.calls("eth_getBlockReceipts"), 1);
+    }
+
+    #[test]
+    #[should_panic(expected = "there is no event to index")]
+    fn a_source_without_events_is_refused() {
+        Node::new().source_of(&[], Finality::Finalized, Verification::None);
     }
 
     #[tokio::test]

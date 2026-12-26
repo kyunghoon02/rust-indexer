@@ -12,11 +12,11 @@ use indexer_core::{
     BlockHash, BlockRef, CancellationToken, Commit, Engine, EngineConfig, Processor, Record, Sink,
     Value,
 };
-use indexer_evm::{Erc20Transfer, EvmSource, EvmSourceConfig, Finality, Verification};
+use indexer_evm::{EventConfig, EvmEvents, EvmSource, EvmSourceConfig, Finality, Verification};
 use indexer_postgres::{PostgresSink, PostgresSinkConfig};
 use sqlx::{AssertSqlSafe, PgPool};
 
-use crate::node::{CONTRACT, NodeConfig, Server};
+use crate::node::{CONTRACT, EVENT, NodeConfig, Server};
 
 #[derive(Parser)]
 struct Args {
@@ -107,20 +107,24 @@ fn median(mut runs: Vec<Measurement>) -> Measurement {
     runs.swap_remove(runs.len() / 2)
 }
 
-async fn open(args: &Args) -> Result<(PostgresSink, String)> {
+async fn open(args: &Args) -> Result<(PostgresSink, EvmEvents, String)> {
     let nanos = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
     let name = format!("bench_{nanos}");
+    let events = EvmEvents::new(&[EventConfig {
+        table: name.clone(),
+        contracts: vec![CONTRACT],
+        event: EVENT.into(),
+    }])?;
     let sink = PostgresSink::connect(
         PostgresSinkConfig {
             url: args.database_url.clone(),
             stream: name.clone(),
-            table: name.clone(),
             fingerprint: "bench".into(),
         },
-        Erc20Transfer.columns(),
+        events.tables().to_vec(),
     )
     .await?;
-    Ok((sink, name))
+    Ok((sink, events, name))
 }
 
 /// Checks the row count, so that a fast but wrong run cannot pass, and cleans up.
@@ -143,7 +147,7 @@ async fn close(pool: &PgPool, table: &str, expected: u64) -> Result<()> {
 }
 
 async fn sink(args: &Args, pool: &PgPool, commits: u64, rows: u64) -> Result<Measurement> {
-    let (sink, table) = open(args).await?;
+    let (sink, _, table) = open(args).await?;
     let block = |number: u64| {
         let mut hash = [7; 32];
         hash[..8].copy_from_slice(&number.wrapping_mul(0x9e37_79b9_7f4a_7c15).to_be_bytes());
@@ -159,13 +163,15 @@ async fn sink(args: &Args, pool: &PgPool, commits: u64, rows: u64) -> Result<Mea
             finalized: Some(commits),
             records: (0..rows)
                 .map(|log_index| Record {
+                    table: 0,
                     block: block(number),
                     tx_hash: block(number << 20 | log_index).hash.0,
                     log_index,
                     values: vec![
+                        Value::Bytes(CONTRACT.to_vec()),
                         Value::Bytes(vec![1; 20]),
                         Value::Bytes(vec![2; 20]),
-                        Value::Uint256(U256::from(number * 1_000_000_007 + log_index).to_string()),
+                        Value::Int256(U256::from(number * 1_000_000_007 + log_index).to_string()),
                     ],
                 })
                 .collect(),
@@ -191,12 +197,11 @@ async fn end_to_end(
     node: NodeConfig,
 ) -> Result<Measurement> {
     let server = Server::start(node).await?;
-    let (sink, table) = open(args).await?;
+    let (sink, events, table) = open(args).await?;
     let source = EvmSource::connect(EvmSourceConfig {
         rpc_url: server.url.clone(),
         chain_id: 1,
-        contract: CONTRACT,
-        topic: Erc20Transfer::TOPIC,
+        events: events.filters(),
         finality: Finality::Finalized,
         verification,
         max_concurrent_requests: 8,
@@ -205,7 +210,7 @@ async fn end_to_end(
     .await?;
     let engine = Engine::new(
         source,
-        Erc20Transfer,
+        events,
         sink,
         EngineConfig {
             start_block: 0,

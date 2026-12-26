@@ -21,5 +21,5 @@ pub use tokio_util::sync::CancellationToken;
 pub use traits::{Processor, Sink, Source};
 pub use types::{
     BlockHash, BlockRange, BlockRef, Chunk, Column, ColumnType, Commit, Heads, Progress, Record,
-    Rollback, Value,
+    Rollback, Table, Value,
 };

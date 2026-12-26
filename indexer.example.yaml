@@ -1,7 +1,7 @@
 # ${NAME} is replaced by the environment variable NAME.
 
 # Progress is stored under this name.
-name: usdc_transfers
+name: stablecoins
 
 source:
   type: evm
@@ -22,13 +22,24 @@ source:
   max_header_batch: 100
 
 processor:
-  type: erc20_transfer
-  contract: "0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48"
+  type: evm_events
+  # Each event gets a table of its own, which is created automatically.
+  # Every parameter becomes a column. Its name can be chosen freely, but the
+  # types and `indexed` must be as in the contract.
+  events:
+    - table: usdc_transfers
+      contract: "0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48"
+      event: Transfer(address indexed from_address, address indexed to_address, uint256 amount)
+    # Several contracts can share a table.
+    - table: approvals
+      contract:
+        - "0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48" # USDC
+        - "0xdAC17F958D2ee523a2206206994597C13D831ec7" # USDT
+      event: Approval(address indexed owner, address indexed spender, uint256 amount)
 
 sink:
   type: postgres
   url: ${DATABASE_URL}
-  table: usdc_transfers
 
 engine:
   # Finalized blocks per eth_getLogs request and per commit. This is only the

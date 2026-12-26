@@ -193,12 +193,13 @@ impl Source for FakeSource {
 struct FakeProcessor;
 
 impl Processor<(BlockRef, u64)> for FakeProcessor {
-    fn columns(&self) -> &'static [Column] {
+    fn tables(&self) -> &[Table] {
         &[]
     }
 
     fn process(&self, (block, index): &(BlockRef, u64)) -> Result<Option<Record>, ProcessError> {
         Ok(Some(Record {
+            table: 0,
             block: *block,
             tx_hash: [0; 32],
             log_index: *index,
