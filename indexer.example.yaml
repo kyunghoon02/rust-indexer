@@ -38,6 +38,8 @@ processor:
       event: Approval(address indexed owner, address indexed spender, uint256 amount)
 
 sink:
+  # postgres | clickhouse (only with `finality: finalized` and without `cluster`)
+  # The url for ClickHouse is http://user:password@host:8123/database.
   type: postgres
   url: ${DATABASE_URL}
 

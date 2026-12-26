@@ -62,8 +62,9 @@ pub struct Chunk<T> {
 pub enum ColumnType {
     Bool,
     Int64,
-    /// Integer of up to 256 bits, signed or not.
+    /// Signed integer of up to 256 bits.
     Int256,
+    Uint256,
     Bytes,
     Text,
     Json,
@@ -87,7 +88,7 @@ pub struct Table {
 pub enum Value {
     Bool(bool),
     Int64(i64),
-    /// Base-10 digits, so that sinks do not need a 256-bit integer type.
+    /// For both 256-bit types. Base-10 digits, so that sinks do not need a 256-bit integer type.
     Int256(String),
     Bytes(Vec<u8>),
     Text(String),

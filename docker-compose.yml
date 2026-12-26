@@ -24,6 +24,25 @@ services:
     ports:
       - "127.0.0.1:8546:8545"
 
+  clickhouse:
+    image: clickhouse/clickhouse-server:26.8-alpine
+    profiles: [test, clickhouse]
+    environment:
+      CLICKHOUSE_USER: indexer
+      CLICKHOUSE_PASSWORD: indexer
+      CLICKHOUSE_DB: indexer
+    ports:
+      - "127.0.0.1:8124:8123"
+    volumes:
+      - clickhouse:/var/lib/clickhouse
+    ulimits:
+      nofile: 262144
+    healthcheck:
+      test: ["CMD", "wget", "-q", "--spider", "http://127.0.0.1:8123/ping"]
+      interval: 1s
+      timeout: 3s
+      retries: 60
+
   # Indexer with monitoring. Runs several instances with `--scale indexer=3`.
   indexer:
     build: .
@@ -61,4 +80,5 @@ services:
     depends_on: [prometheus]
 
 volumes:
+  clickhouse:
   postgres:

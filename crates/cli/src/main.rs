@@ -5,6 +5,7 @@ use std::{io::IsTerminal, path::PathBuf};
 
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
+use indexer_clickhouse::{ClickhouseSink, ClickhouseSinkConfig};
 use indexer_core::{CancellationToken, Engine, Outcome, Processor};
 use indexer_evm::{EventConfig, EvmEvents, EvmSource, EvmSourceConfig};
 use indexer_postgres::{PostgresSink, PostgresSinkConfig, SharedPostgres};
@@ -60,7 +61,6 @@ async fn run(config: Config) -> Result<()> {
         max_header_batch,
     } = config.source;
     let ProcessorConfig::EvmEvents { events } = config.processor;
-    let SinkConfig::Postgres { url } = config.sink;
 
     let events: Vec<EventConfig> = events.into_iter().map(Into::into).collect();
     let processor = EvmEvents::new(&events).context("invalid processor config")?;
@@ -75,20 +75,12 @@ async fn run(config: Config) -> Result<()> {
     })
     .await
     .context("could not connect to the source")?;
-    let sink = PostgresSink::connect(
-        PostgresSinkConfig {
-            url,
-            stream: config.name,
-            // Only what decides the stored rows; tuning may change freely.
-            fingerprint: format!(
-                "evm chain={chain_id} start={start_block} {}",
-                processor.fingerprint()
-            ),
-        },
-        processor.tables().to_vec(),
-    )
-    .await
-    .context("could not open the sink")?;
+    // Only what decides the stored rows; tuning may change freely.
+    let fingerprint = format!(
+        "evm chain={chain_id} start={start_block} {}",
+        processor.fingerprint()
+    );
+    let tables = processor.tables().to_vec();
 
     let engine = config.engine.build(start_block, end_block);
     let shutdown = CancellationToken::new();
@@ -102,14 +94,38 @@ async fn run(config: Config) -> Result<()> {
         }
     });
 
-    let outcome = match config.cluster {
-        Some(cluster) => {
-            let sink =
-                SharedPostgres::new(sink, cluster.into()).context("invalid cluster config")?;
-            let engine = Engine::new(source, processor, sink, engine)?;
-            engine.run_shared(&shutdown).await?
+    let outcome = match config.sink {
+        SinkConfig::Postgres { url } => {
+            let sink_config = PostgresSinkConfig {
+                url,
+                stream: config.name,
+                fingerprint,
+            };
+            let sink = PostgresSink::connect(sink_config, tables)
+                .await
+                .context("could not open the sink")?;
+            match config.cluster {
+                Some(cluster) => {
+                    let sink = SharedPostgres::new(sink, cluster.into())
+                        .context("invalid cluster config")?;
+                    let engine = Engine::new(source, processor, sink, engine)?;
+                    engine.run_shared(&shutdown).await?
+                }
+                None => {
+                    let engine = Engine::new(source, processor, sink, engine)?;
+                    engine.run(&shutdown).await?
+                }
+            }
         }
-        None => {
+        SinkConfig::Clickhouse { url } => {
+            let sink_config = ClickhouseSinkConfig {
+                url,
+                stream: config.name,
+                fingerprint,
+            };
+            let sink = ClickhouseSink::connect(sink_config, tables)
+                .await
+                .context("could not open the sink")?;
             let engine = Engine::new(source, processor, sink, engine)?;
             engine.run(&shutdown).await?
         }

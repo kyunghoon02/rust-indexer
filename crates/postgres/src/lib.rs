@@ -6,12 +6,12 @@
 
 mod shared;
 
-use std::{collections::HashSet, fmt::Write, sync::Arc};
+use std::{fmt::Write, sync::Arc};
 
 use async_trait::async_trait;
 use indexer_core::{
-    BlockHash, BlockRef, ColumnType, Commit, Progress, Record, Rollback, Sink, SinkError, Table,
-    Value,
+    BlockHash, BlockRef, ColumnType, Commit, POSITION, Progress, Record, Rollback, Sink, SinkError,
+    Table, Value, check_tables, group_by_table,
 };
 use sqlx::{AssertSqlSafe, PgPool, Postgres, Transaction, postgres::PgPoolOptions};
 
@@ -19,8 +19,6 @@ pub use shared::{PostgresLease, SharedConfig, SharedPostgres};
 
 /// Rows are sent to the server in pieces of about this size.
 const COPY_BUFFER: usize = 1 << 20;
-/// Columns that every table starts with.
-const POSITION: [&str; 4] = ["block_number", "block_hash", "tx_hash", "log_index"];
 
 #[derive(Debug, Clone)]
 pub struct PostgresSinkConfig {
@@ -48,7 +46,7 @@ impl PostgresSink {
         config: PostgresSinkConfig,
         tables: Vec<Table>,
     ) -> Result<Self, SinkError> {
-        validate(&tables)?;
+        check_tables(&tables)?;
         let pool = PgPoolOptions::new()
             .max_connections(2)
             .connect(&config.url)
@@ -283,17 +281,7 @@ impl PostgresSink {
         tx: &mut Transaction<'_, Postgres>,
         records: &[Record],
     ) -> Result<(), SinkError> {
-        let mut by_table = vec![vec![]; self.tables.len()];
-        for record in records {
-            let Some(records) = by_table.get_mut(record.table) else {
-                return Err(SinkError::Invalid(format!(
-                    "a record is for table {}, but there are only {}",
-                    record.table,
-                    self.tables.len()
-                )));
-            };
-            records.push(record);
-        }
+        let by_table = group_by_table(records, self.tables.len())?;
         for (table, records) in self.tables.iter().zip(&by_table) {
             if !records.is_empty() {
                 self.copy(tx, table, records).await?;
@@ -372,7 +360,9 @@ fn write_row(buffer: &mut String, record: &Record, table: &Table) -> Result<(), 
             (Value::Int64(value), ColumnType::Int64) => {
                 write!(buffer, "{value}").expect("writing to a string cannot fail");
             }
-            (Value::Int256(text), ColumnType::Int256) if is_integer(text) => buffer.push_str(text),
+            (Value::Int256(text), ColumnType::Int256 | ColumnType::Uint256) if is_integer(text) => {
+                buffer.push_str(text);
+            }
             (Value::Bytes(bytes), ColumnType::Bytes) => write_hex(buffer, bytes),
             (Value::Text(text), ColumnType::Text) | (Value::Json(text), ColumnType::Json)
                 if !text.contains('\0') =>
@@ -579,7 +569,7 @@ fn sql_type(ty: ColumnType) -> &'static str {
     match ty {
         ColumnType::Bool => "boolean",
         ColumnType::Int64 => "bigint",
-        ColumnType::Int256 => "numeric(78, 0)",
+        ColumnType::Int256 | ColumnType::Uint256 => "numeric(78, 0)",
         ColumnType::Bytes => "bytea",
         ColumnType::Text => "text",
         ColumnType::Json => "jsonb",
@@ -589,45 +579,6 @@ fn sql_type(ty: ColumnType) -> &'static str {
 /// Lets names like `from` and `order` be used. Safe only for validated names.
 fn quote(name: &str) -> String {
     format!("\"{name}\"")
-}
-
-fn validate(tables: &[Table]) -> Result<(), SinkError> {
-    let mut names = HashSet::new();
-    for table in tables {
-        validate_name("table", &table.name)?;
-        if !names.insert(&table.name) {
-            return Err(SinkError::Invalid(format!(
-                "table {:?} is used twice",
-                table.name
-            )));
-        }
-        let mut columns = HashSet::from(POSITION);
-        for column in &table.columns {
-            validate_name("column", &column.name)?;
-            if !columns.insert(&column.name) {
-                return Err(SinkError::Invalid(format!(
-                    "table {:?} would have two columns named {:?}",
-                    table.name, column.name
-                )));
-            }
-        }
-    }
-    Ok(())
-}
-
-/// Names go into SQL text, so only plain lowercase identifiers pass.
-fn validate_name(kind: &str, name: &str) -> Result<(), SinkError> {
-    let mut chars = name.chars();
-    let valid = name.len() <= 63
-        && chars.next().is_some_and(|c| c.is_ascii_lowercase())
-        && chars.all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_');
-    if valid {
-        Ok(())
-    } else {
-        Err(SinkError::Invalid(format!(
-            "{kind} name {name:?} must be 1-63 characters of a-z, 0-9 and _, starting with a letter"
-        )))
-    }
 }
 
 fn to_i64(value: u64) -> Result<i64, SinkError> {
@@ -704,41 +655,5 @@ mod tests {
         }
         assert!(write(&columns[..1], vec![Value::Int64(1)]).is_err());
         assert!(write(&columns[4..], vec![Value::Text("\0".into())]).is_err());
-    }
-
-    #[test]
-    fn tables_must_not_clash() {
-        let ty = ColumnType::Bytes;
-        assert!(validate(&[table("a", &[("from", ty)]), table("b", &[("from", ty)])]).is_ok());
-        for bad in [
-            vec![table("a", &[]), table("a", &[])],
-            vec![table("a", &[("x", ty), ("x", ty)])],
-            vec![table("a", &[("block_number", ty)])],
-            vec![table("a", &[("x\"", ty)])],
-        ] {
-            assert!(validate(&bad).is_err(), "{bad:?}");
-        }
-    }
-
-    #[test]
-    fn names_cannot_inject_sql() {
-        for good in ["transfers", "t", "usdc_2024"] {
-            assert!(validate_name("table", good).is_ok(), "{good}");
-        }
-        let long = "a".repeat(64);
-        for bad in [
-            "",
-            "1a",
-            "_a",
-            "A",
-            "a-b",
-            "a b",
-            "a;drop table x",
-            "a\"",
-            "é",
-            &long,
-        ] {
-            assert!(validate_name("table", bad).is_err(), "{bad}");
-        }
     }
 }

@@ -2,7 +2,7 @@
 
 [![CI](https://github.com/kyunghoon02/rust-indexer/actions/workflows/ci.yml/badge.svg)](https://github.com/kyunghoon02/rust-indexer/actions/workflows/ci.yml)
 
-이더리움 JSON-RPC로 컨트랙트 이벤트를 받아 PostgreSQL에 저장하는 Rust 인덱서다. 어떤 이벤트를 저장할지는 YAML에 적는다. 프로세스가 중간에 죽거나, reorg가 나거나, RPC 응답에서 로그가 누락돼도 DB가 체인과 어긋나지 않게 만들었다.
+이더리움 JSON-RPC로 컨트랙트 이벤트를 받아 PostgreSQL이나 ClickHouse에 저장하는 Rust 인덱서다. 어떤 이벤트를 저장할지는 YAML에 적는다. 프로세스가 중간에 죽거나, reorg가 나거나, RPC 응답에서 로그가 누락돼도 DB가 체인과 어긋나지 않게 만들었다.
 
 ## 실행 방법
 
@@ -47,6 +47,28 @@ processor:
 
 로그가 설정한 이벤트와 맞지 않으면 건너뛰지 않고 에러를 내고 종료한다. ERC-721 컨트랙트에 ERC-20 `Transfer`를 적은 경우가 그렇다. 타입을 잘못 적으면 아예 다른 이벤트로 취급돼 아무것도 저장되지 않으므로, 시작할 때 출력되는 `topic0`을 확인하는 게 좋다.
 
+## DB 선택
+
+기본은 PostgreSQL이다. ClickHouse를 쓰려면 `sink`를 바꾼다.
+
+```yaml
+sink:
+  type: clickhouse
+  url: ${CLICKHOUSE_URL}   # http://user:password@host:8123/database
+```
+
+| | PostgreSQL | ClickHouse |
+|---|---|---|
+| 저장하는 블록 | 최신 블록까지 | finalized 블록만 |
+| 여러 인스턴스 | 가능 | 불가능 |
+| 정확한 조회 | 그대로 조회 | `FINAL`을 붙여서 조회 |
+
+ClickHouse에는 여러 테이블을 묶는 트랜잭션이 없다. 그래서 데이터를 먼저 저장하고 블록 번호를 나중에 저장한다. 그 사이에 죽으면 같은 데이터를 한 번 더 저장하고, `ReplacingMergeTree`가 중복을 제거한다. 제거되기 전에도 정확한 결과를 보려면 `SELECT ... FROM usdc_transfers FINAL`처럼 조회한다.
+
+바뀔 수 있는 블록은 다시 저장할 때 내용이 달라질 수 있어서 받지 않는다. `finality`가 `finalized`가 아니면 시작할 때 에러를 낸다.
+
+`address`나 `bytes32`는 원본 바이트 그대로 `String`에 저장한다. 읽을 때는 `hex(from_address)`, 조건을 걸 때는 `from_address = unhex('...')`를 쓴다.
+
 ## 구조
 
 ```mermaid
@@ -74,7 +96,8 @@ flowchart LR
 crates/
   core       인덱싱 엔진 (체인, DB와 무관)
   evm        JSON-RPC 수집, 이벤트 디코딩
-  postgres   PostgreSQL 저장
+  postgres   PostgreSQL 저장, 작업 분배
+  clickhouse ClickHouse 저장
   cli        YAML 설정, 실행 파일
   bench      벤치마크
 ```
@@ -89,20 +112,24 @@ flowchart TB
     engine["Engine"]
     source["EvmSource"]
     events["EvmEvents"]
-    shared["SharedPostgres"]
+    chsink["ClickhouseSink"]
     sink["PostgresSink"]
+    shared["SharedPostgres"]
     rpc["RPC 노드"]
     db[("PostgreSQL")]
+    ch[("ClickHouse")]
 
     cli --> engine
     engine -- "Source" --> source
     engine -- "Processor" --> events
+    engine -- "Sink" --> chsink
     engine -- "Sink" --> sink
     engine -- "Coordinator" --> shared
     shared --> sink
     source --> rpc
     shared --> db
     sink --> db
+    chsink --> ch
 ```
 
 화살표에 적힌 `Source`, `Processor`, `Sink`, `Coordinator`는 `core`에 정의한 트레이트다. `Engine`은 이 트레이트만 사용하므로, 다른 체인이나 DB를 지원할 때는 해당 트레이트를 새로 구현하면 된다. `SharedPostgres`는 `cluster`를 설정했을 때만 쓴다.
@@ -179,7 +206,7 @@ docker compose --profile app up -d --build --scale indexer=3
 
 ### 비정상 종료
 
-데이터와 마지막으로 처리한 블록 번호를 같은 트랜잭션에 저장한다. 둘 중 하나만 저장되는 경우가 없어서 언제 죽어도 다시 실행하면 이어진다.
+PostgreSQL에서는 데이터와 마지막으로 처리한 블록 번호를 같은 트랜잭션에 저장한다. 둘 중 하나만 저장되는 경우가 없어서 언제 죽어도 다시 실행하면 이어진다.
 
 `cluster` 없이 같은 인덱서를 실수로 두 개 띄우면, 커밋할 때 DB에 저장된 블록 번호가 예상과 다른 쪽이 에러를 내고 종료된다.
 
@@ -247,13 +274,14 @@ cargo run --release -p indexer-bench
 cargo test --workspace
 ```
 
-PostgreSQL이 필요한 테스트와 Anvil에서 실제 reorg를 일으키는 테스트는 기본 실행에서 제외된다. 함께 실행하려면:
+DB가 필요한 테스트와 Anvil에서 실제 reorg를 일으키는 테스트는 기본 실행에서 제외된다. 함께 실행하려면:
 
 ```powershell
 docker compose --profile test up -d --wait
 $env:TEST_DATABASE_URL = "postgres://indexer:indexer@127.0.0.1:5433/indexer"
+$env:TEST_CLICKHOUSE_URL = "http://indexer:indexer@127.0.0.1:8124/indexer"
 $env:TEST_ANVIL_URL = "http://127.0.0.1:8546"
 cargo test --workspace -- --include-ignored
 ```
 
-`crates/core/tests/engine.rs`에는 reorg, 강제 종료, 요청 실패를 무작위로 섞은 시나리오 1,000개를 돌리는 테스트가 있다. 실패하면 출력된 시드로 재현할 수 있다. `crates/postgres/tests/shared.rs`는 인스턴스 4개를 무작위로 죽이면서 reorg를 일으키고, 최종 결과가 체인과 같은지 확인한다.
+`crates/core/tests/engine.rs`에는 reorg, 강제 종료, 요청 실패를 무작위로 섞은 시나리오 1,000개를 돌리는 테스트가 있다. 실패하면 출력된 시드로 재현할 수 있다. `crates/postgres/tests/shared.rs`는 인스턴스 4개를 무작위로 죽이면서 reorg를 일으키고, 최종 결과가 체인과 같은지 확인한다. `crates/clickhouse/tests/clickhouse.rs`는 같은 인덱서 두 개를 동시에 띄우고 계속 죽이면서 중복이나 누락이 없는지 확인한다.

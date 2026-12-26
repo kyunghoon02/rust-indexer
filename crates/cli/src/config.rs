@@ -53,6 +53,7 @@ pub enum ProcessorConfig {
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub enum SinkConfig {
     Postgres { url: String },
+    Clickhouse { url: String },
 }
 
 #[derive(Debug, Deserialize)]
@@ -227,7 +228,24 @@ impl Config {
         // and leaves `${...}` in comments alone.
         let mut value: Value = serde_yaml_ng::from_str(text)?;
         expand(&mut value, &env)?;
-        Ok(serde_yaml_ng::from_value(value)?)
+        let config: Self = serde_yaml_ng::from_value(value)?;
+        config.check()?;
+        Ok(config)
+    }
+}
+
+impl Config {
+    fn check(&self) -> Result<()> {
+        if let SinkConfig::Clickhouse { .. } = self.sink {
+            let SourceConfig::Evm { finality, .. } = &self.source;
+            if Finality::from(*finality) != Finality::Finalized {
+                bail!("the clickhouse sink cannot undo reorgs and needs `finality: finalized`");
+            }
+            if self.cluster.is_some() {
+                bail!("`cluster` needs the postgres sink");
+            }
+        }
+        Ok(())
     }
 }
 
@@ -307,6 +325,16 @@ mod tests {
         let default = SharedConfig::from(ClusterSection::default());
         assert_eq!(shown.segment_size, default.segment_size);
         assert_eq!(shown.lease, default.lease);
+    }
+
+    #[test]
+    fn clickhouse_only_takes_final_blocks_from_one_instance() {
+        let clickhouse = EXAMPLE.replace("type: postgres", "type: clickhouse");
+        assert!(Config::parse(&clickhouse, env).is_ok());
+        let latest = clickhouse.replace("finality: finalized", "finality: latest");
+        assert!(Config::parse(&latest, env).is_err());
+        let shared = format!("{clickhouse}\ncluster: {{}}");
+        assert!(Config::parse(&shared, env).is_err());
     }
 
     #[test]
