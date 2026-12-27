@@ -2,7 +2,27 @@
 
 [![CI](https://github.com/kyunghoon02/rust-indexer/actions/workflows/ci.yml/badge.svg)](https://github.com/kyunghoon02/rust-indexer/actions/workflows/ci.yml)
 
-이더리움 JSON-RPC로 컨트랙트 이벤트를 받아 PostgreSQL이나 ClickHouse에 저장하는 Rust 인덱서다. 어떤 이벤트를 저장할지는 YAML에 적는다. 프로세스가 중간에 죽거나, reorg가 나거나, RPC 응답에서 로그가 누락돼도 DB가 체인과 어긋나지 않게 만들었다.
+이더리움 JSON-RPC로 컨트랙트 이벤트를 받아 PostgreSQL이나 ClickHouse에 저장하는 Rust 인덱서다. 저장할 이벤트는 YAML에 적는다. 프로세스가 중간에 죽거나 reorg가 나도 DB가 체인과 어긋나지 않게 만들었다. RPC 응답에서 누락된 로그도 찾아서 복구하며, 어디까지 찾아내는지는 [검증 수준](#로그-누락)에 따라 다르다.
+
+## 장애 실험
+
+인스턴스 3개로 메인넷의 USDC `Transfer`를 받으면서 하나씩 종료해 봤다.
+
+| 상황 | 횟수 | 결과 |
+|---|---:|---|
+| 최신 블록을 맡은 인스턴스를 정상 종료 (`docker stop`) | 10 | 0.1~3.1초 뒤 다른 인스턴스가 이어받음 (중앙값 0.7초) |
+| 최신 블록을 맡은 인스턴스를 강제 종료 (`docker kill`) | 10 | 7.8~13.2초 뒤 다른 인스턴스가 이어받음 (중앙값 10.7초) |
+| 과거 블록을 받던 인스턴스를 강제 종료한 뒤 재시작 | 3 | 남은 블록을 이어서 받음 |
+
+정상 종료할 때는 맡은 작업을 반납하므로, 5초마다 확인하는 대기 인스턴스가 바로 가져간다. 강제 종료되면 반납하지 못해 만료 시간(`lease_seconds`, 실험에서는 10초)이 지나야 넘어간다.
+
+실험이 끝난 뒤 finalized된 7,720개 블록의 452,500행을 다른 RPC에서 받은 로그와 비교했고, 누락되거나 중복되거나 값이 다른 행은 없었다.
+
+2026년 12월에 개발 PC 한 대에서 Docker로 측정했고, 세 인스턴스가 공개 RPC 하나를 같이 썼다. [모니터링](#모니터링)에 있는 명령으로 같은 구성을 띄울 수 있다.
+
+![최신 블록을 맡은 인스턴스를 강제 종료했을 때의 Grafana 대시보드](docs/takeover.png)
+
+같은 구성을 한 번 더 띄워 찍은 화면이다. 왼쪽 아래 "인스턴스별 작업"을 보면, 최신 블록을 맡은 172.22.0.5를 강제 종료하자 대기하던 172.22.0.7이 이어받는다. 다시 띄운 172.22.0.5는 대기한다.
 
 ## 실행 방법
 
@@ -15,7 +35,7 @@ $env:ETH_RPC_URL = "https://..."
 cargo run --release -- run --config indexer.example.yaml
 ```
 
-예제 설정은 오래된 블록을 읽어서 아카이브 RPC가 필요하다.
+예제 설정은 오래된 블록을 읽으므로, 과거 블록의 로그를 제공하는 RPC가 필요하다.
 
 `end_block`을 지우면 최신 블록을 계속 따라간다. `Ctrl+C`로 종료한 뒤 다시 실행하면 이어서 진행한다. 로그를 더 보려면 `RUST_LOG=debug`로 실행한다.
 
@@ -30,7 +50,7 @@ processor:
       event: Transfer(address indexed from_address, address indexed to_address, uint256 amount)
 ```
 
-이벤트마다 테이블이 하나씩 만들어지고, 파라미터가 컬럼이 된다. `contract`에 주소를 여러 개 적으면 한 테이블에 모인다. 어느 컨트랙트에서 나온 로그인지는 `contract_address` 컬럼에 남는다.
+이벤트마다 테이블이 하나씩 만들어지고, 파라미터가 컬럼이 된다. `contract`에 주소를 여러 개 적으면 그 컨트랙트들의 이벤트가 한 테이블에 저장된다. 어느 컨트랙트에서 나온 로그인지는 `contract_address` 컬럼에 남는다.
 
 파라미터 이름은 바꿔도 되지만 타입과 `indexed`는 컨트랙트와 같아야 한다. `sqrtPriceX96` 같은 이름은 `sqrt_price_x96`으로 바뀐다.
 
@@ -45,7 +65,7 @@ processor:
 
 `string`, `bytes`, 배열, 튜플에 `indexed`가 붙으면 체인에 해시만 남는다. 이 경우 `이름_hash` 컬럼에 해시를 저장한다.
 
-로그가 설정한 이벤트와 맞지 않으면 건너뛰지 않고 에러를 내고 종료한다. ERC-721 컨트랙트에 ERC-20 `Transfer`를 적은 경우가 그렇다. 타입을 잘못 적으면 아예 다른 이벤트로 취급돼 아무것도 저장되지 않으므로, 시작할 때 출력되는 `topic0`을 확인하는 게 좋다.
+받은 로그의 형식이 설정에 적은 이벤트와 맞지 않으면, 건너뛰지 않고 에러를 내며 종료한다. ERC-721 컨트랙트에 ERC-20 `Transfer`를 적은 경우가 그렇다. 타입을 잘못 적으면 아예 다른 이벤트로 취급돼 아무것도 저장되지 않으므로, 시작할 때 출력되는 `topic0`을 확인하는 게 좋다.
 
 ## DB 선택
 
@@ -61,11 +81,11 @@ sink:
 |---|---|---|
 | 저장하는 블록 | 최신 블록까지 | finalized 블록만 |
 | 여러 인스턴스 | 가능 | 불가능 |
-| 정확한 조회 | 그대로 조회 | `FINAL`을 붙여서 조회 |
+| 중복 없이 조회하려면 | 그대로 조회 | `FINAL`을 붙여서 조회 |
 
 ClickHouse에는 여러 테이블을 묶는 트랜잭션이 없다. 그래서 데이터를 먼저 저장하고 블록 번호를 나중에 저장한다. 그 사이에 죽으면 같은 데이터를 한 번 더 저장하고, `ReplacingMergeTree`가 중복을 제거한다. 제거되기 전에도 정확한 결과를 보려면 `SELECT ... FROM usdc_transfers FINAL`처럼 조회한다.
 
-바뀔 수 있는 블록은 다시 저장할 때 내용이 달라질 수 있어서 받지 않는다. `finality`가 `finalized`가 아니면 시작할 때 에러를 낸다.
+finalized되지 않은 블록은 다시 받았을 때 내용이 달라질 수 있어 ClickHouse에 저장하지 않는다. `finality`가 `finalized`가 아니면 시작할 때 에러를 낸다.
 
 `address`나 `bytes32`는 원본 바이트 그대로 `String`에 저장한다. 읽을 때는 `hex(from_address)`, 조건을 걸 때는 `from_address = unhex('...')`를 쓴다.
 
@@ -139,7 +159,7 @@ flowchart TB
 
 ## 여러 인스턴스로 실행
 
-설정에 `cluster`를 추가하고, 같은 설정 파일로 원하는 만큼 실행하면 된다. 조율은 PostgreSQL로 하기 때문에 따로 띄울 서버는 없다.
+설정에 `cluster`를 추가하고, 같은 설정 파일로 원하는 만큼 실행하면 된다. 작업 분배도 PostgreSQL로 하므로 따로 띄울 서버는 없다.
 
 ```yaml
 cluster:
@@ -147,7 +167,7 @@ cluster:
   lease_seconds: 30     # 이 시간 동안 응답이 없으면 다른 인스턴스가 이어받음
 ```
 
-finalized 블록은 구간으로 나눠서 동시에 처리한다. 앞 구간이 모두 끝나면 parent hash가 이어지는지 확인하고 합친다. 남은 블록이 `segment_size`보다 적으면 한 인스턴스만 최신 블록을 따라가고, 나머지는 대기한다.
+finalized 블록은 구간으로 나눠서 동시에 처리한다. 앞 구간이 모두 끝나면 parent hash가 이어지는지 확인하고, 전체 진행 상황을 그 구간 끝으로 옮긴다. 남은 블록이 `segment_size`보다 적으면 한 인스턴스만 최신 블록을 따라가고, 나머지는 대기한다.
 
 인스턴스가 죽으면 다른 인스턴스가 마지막 커밋 다음부터 이어받는다. 작업을 배정할 때마다 새 토큰을 발급하고 커밋할 때 이 토큰을 확인하므로, 죽은 줄 알았던 인스턴스가 뒤늦게 돌아와도 중복 저장되지 않는다.
 
@@ -173,7 +193,7 @@ sequenceDiagram
     B->>DB: 801~1000 커밋 (토큰 b)
 ```
 
-RPC 요청 한도가 병목이면 인스턴스마다 다른 RPC를 써야 빨라진다. 같은 RPC를 쓰면 한도를 나눠 쓸 뿐이다.
+RPC 요청 한도가 병목이면 인스턴스마다 다른 RPC를 써야 빨라진다. 같은 RPC를 쓰면 한도를 나눠 쓸 뿐이다. 인스턴스 3개가 공개 RPC 하나를 같이 썼을 때는 과거 블록을 받는 동안 요청의 절반 정도가 한도에 걸렸다.
 
 과거 블록을 나눠 받는 동안에는 테이블에 아직 비어 있는 구간이 있을 수 있다. 빠짐없이 저장된 마지막 블록은 `_indexer_streams`의 `block_number`에서 확인할 수 있다.
 
@@ -193,17 +213,17 @@ metrics:
 | `indexer_rpc_requests_total`, `indexer_rpc_seconds` | RPC 요청 결과와 응답 시간 |
 | `indexer_commit_seconds` | 커밋 시간 |
 | `indexer_reorgs_total` | 롤백한 횟수 |
-| `indexer_recovered_logs_total` | 영수증에서 되살린 로그 수 |
+| `indexer_recovered_logs_total` | 영수증에서 복구한 로그 수 |
 | `indexer_task` | 인스턴스가 맡은 작업 (`backfill`, `follow`, `idle`) |
 
-인덱서 3개와 PostgreSQL, Prometheus, Grafana를 한 번에 띄우려면:
+인덱서 3개와 PostgreSQL, Prometheus, Grafana는 다음 명령으로 한 번에 띄운다.
 
 ```powershell
 $env:ETH_RPC_URL = "https://..."
 docker compose --profile app up -d --build --scale indexer=3
 ```
 
-대시보드는 http://localhost:3000/d/indexer 에서 볼 수 있다. `docker kill rust-indexer-indexer-1`로 하나를 죽이면 10초쯤 뒤에 다른 인스턴스가 이어받는다. 어떤 이벤트를 저장할지는 `docker/indexer.yaml`에서 바꾼다.
+대시보드는 http://localhost:3000/d/indexer 에서 볼 수 있다. `docker kill rust-indexer-indexer-1`로 하나를 죽이면 10초쯤 뒤에 다른 인스턴스가 이어받는다. 저장할 이벤트는 `docker/indexer.yaml`에서 바꾼다.
 
 ## Kubernetes
 
@@ -220,11 +240,11 @@ kubectl -n indexer port-forward svc/grafana 3000:3000
 
 대시보드 주소는 위와 같고, 인스턴스가 Pod 이름으로 표시된다. 다 쓴 뒤에는 `kind delete cluster --name rust-indexer`로 지운다.
 
-`k8s/base`에는 인덱서만 있다. 다른 클러스터에 배포할 때는 `k8s/base`를 가져다 이미지 주소를 바꾸고, `DATABASE_URL`과 `ETH_RPC_URL`이 든 `indexer` Secret을 만든다. 어떤 이벤트를 저장할지는 `k8s/base/indexer.yaml`에서 바꾼다.
+`k8s/base`에는 인덱서만 있다. 다른 클러스터에 배포할 때는 `k8s/base`를 가져다 이미지 주소를 바꾸고, `DATABASE_URL`과 `ETH_RPC_URL`이 든 `indexer` Secret을 만든다. 저장할 이벤트는 `k8s/base/indexer.yaml`에서 바꾼다.
 
 - Pod를 정상 종료하면 맡은 작업을 바로 반납한다. 강제 종료되면 `lease_seconds`가 지난 뒤 다른 Pod가 이어받는다.
 - 인덱서는 요청을 받는 서버가 아니라서 readiness probe가 없다. 대신 새 Pod가 10초 동안 떠 있어야 다음 Pod를 교체한다. 설정이 잘못돼서 새 Pod가 바로 죽으면 기존 Pod는 그대로 남는다.
-- 과거 블록을 받을 때만 `replicas`를 늘리면 된다. 최신 블록은 Pod 하나만 처리하고 나머지는 대기한다.
+- `replicas`를 늘리는 것은 과거 블록을 받을 때만 효과가 있다. 최신 블록은 Pod 하나만 처리하고 나머지는 대기한다.
 
 ## 장애 처리
 
@@ -232,7 +252,7 @@ kubectl -n indexer port-forward svc/grafana 3000:3000
 
 PostgreSQL에서는 데이터와 마지막으로 처리한 블록 번호를 같은 트랜잭션에 저장한다. 둘 중 하나만 저장되는 경우가 없어서 언제 죽어도 다시 실행하면 이어진다.
 
-`cluster` 없이 같은 인덱서를 실수로 두 개 띄우면, 커밋할 때 DB에 저장된 블록 번호가 예상과 다른 쪽이 에러를 내고 종료된다.
+`cluster` 없이 같은 인덱서를 실수로 두 개 띄우면, 늦게 커밋한 쪽이 에러를 내고 종료된다. 커밋할 때마다 DB의 진행 상황이 자신이 알던 값과 같은지 확인하기 때문이다.
 
 ### Reorg
 
@@ -242,7 +262,7 @@ finalized 블록이 바뀐 경우는 대개 RPC 문제이므로, 롤백하지 �
 
 ### 로그 누락
 
-RPC가 에러 없이 일부 로그를 빼고 응답하는 경우가 있다. 블록 헤더와 비교해서 누락이 있으면 영수증(`eth_getBlockReceipts`)에서 다시 읽는다. 검증 수준은 `verify`로 정한다.
+RPC가 에러 없이 일부 로그를 빼고 응답하는 경우가 있다. 응답을 블록 헤더와 비교해서 누락이 있으면 영수증(`eth_getBlockReceipts`)에서 다시 읽는다. 검증 수준은 `verify`로 정한다.
 
 | `verify` | 검증 방법 |
 |---|---|
@@ -252,7 +272,7 @@ RPC가 에러 없이 일부 로그를 빼고 응답하는 경우가 있다. 블�
 
 ## 성능
 
-공개 RPC는 한 번에 조회할 수 있는 블록 수가 저마다 다르다. drpc 무료 플랜은 100개, 1rpc는 50개였고(2026년 12월) 에러 메시지도 제각각이었다. 그래서 메시지를 해석하지 않고, 요청이 성공하면 범위를 늘리고 실패하면 줄인다. 헤더 배치 크기도 같은 방식으로 정한다.
+공개 RPC는 한 번에 조회할 수 있는 블록 수가 저마다 다르다. drpc 무료 플랜은 100개, 1rpc는 50개였고(2026년 12월) 에러 메시지도 제각각이었다. 그래서 메시지에서 한도를 읽어 내는 대신, 요청이 성공하면 범위를 늘리고 실패하면 줄인다. 헤더 배치 크기도 같은 방식으로 정한다.
 
 아래는 응답에 50ms가 걸리는 mock 노드와 실제 PostgreSQL로 측정한 결과다. "개선 전"은 조회 범위를 고정하고, 헤더를 하나씩 요청하고, `INSERT`로 저장하던 버전이다.
 
@@ -291,6 +311,7 @@ cargo run --release -p indexer-bench
 - 영수증 형식이 이더리움과 다른 일부 L2에서는 `none`만 쓸 수 있다.
 - DB에 커밋하는 동안에는 다음 블록을 요청하지 않는다. 로그가 많은 컨트랙트에서는 이 부분이 병목이고, 인스턴스를 늘리면 줄어든다.
 - 최신 블록은 인스턴스가 여러 개여도 하나만 처리한다.
+- 저장소에 있는 Docker Compose와 Kubernetes 설정에서는 모든 인스턴스가 같은 RPC를 쓴다. 인스턴스마다 다른 RPC를 쓰려면 `ETH_RPC_URL`을 따로 넣도록 설정을 나눠야 한다.
 
 ## 테스트
 
@@ -298,7 +319,7 @@ cargo run --release -p indexer-bench
 cargo test --workspace
 ```
 
-DB가 필요한 테스트와 Anvil에서 실제 reorg를 일으키는 테스트는 기본 실행에서 제외된다. 함께 실행하려면:
+DB가 필요한 테스트와 Anvil에서 실제 reorg를 일으키는 테스트는 기본 실행에서 제외된다. 다음과 같이 함께 실행한다.
 
 ```powershell
 docker compose --profile test up -d --wait
@@ -308,4 +329,4 @@ $env:TEST_ANVIL_URL = "http://127.0.0.1:8546"
 cargo test --workspace -- --include-ignored
 ```
 
-`crates/core/tests/engine.rs`에는 reorg, 강제 종료, 요청 실패를 무작위로 섞은 시나리오 1,000개를 돌리는 테스트가 있다. 실패하면 출력된 시드로 재현할 수 있다. `crates/postgres/tests/shared.rs`는 인스턴스 4개를 무작위로 죽이면서 reorg를 일으키고, 최종 결과가 체인과 같은지 확인한다. `crates/clickhouse/tests/clickhouse.rs`는 같은 인덱서 두 개를 동시에 띄우고 계속 죽이면서 중복이나 누락이 없는지 확인한다.
+`crates/core/tests/engine.rs`에는 메모리에 만든 가짜 체인과 DB로 reorg, 비정상 종료, 요청 실패를 무작위로 섞은 시나리오 1,000개를 돌리는 테스트가 있다. 실패하면 출력된 시드로 재현할 수 있다. `crates/postgres/tests/shared.rs`는 실제 PostgreSQL에서 인스턴스 4개를 무작위로 중단시키면서 reorg를 일으키고, 최종 결과가 체인과 같은지 확인한다. `crates/clickhouse/tests/clickhouse.rs`는 실제 ClickHouse에서 같은 인덱서 두 개를 동시에 돌리고 계속 중단시키면서 중복이나 누락이 없는지 확인한다. 두 테스트 모두 체인은 가짜를 쓰고, OS 프로세스를 죽이는 대신 실행 중인 엔진을 중간에 멈춘다.
