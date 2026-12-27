@@ -1,0 +1,7 @@
+# Lets k8s/local use the same file as docker-compose.yml.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+
+configMapGenerator:
+  - name: postgres-init
+    files: [dashboard.sql]

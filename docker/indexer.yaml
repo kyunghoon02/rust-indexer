@@ -14,6 +14,12 @@ processor:
     - table: usdc_transfers
       contract: "0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48"
       event: Transfer(address indexed from_address, address indexed to_address, uint256 amount)
+    - table: weth_usdc_swaps
+      contract: "0x88e6A0c2dDD26FEEb64F039a2c41296FcB3f5640" # USDC/WETH 0.05%
+      event: Swap(address indexed sender, address indexed recipient, int256 amount0, int256 amount1, uint160 sqrtPriceX96, uint128 liquidity, int24 tick)
+    - table: aave_borrows
+      contract: "0x87870Bca3F3fD6335C3F4ce8392D69350B4fA4E2" # Aave V3 pool
+      event: Borrow(address indexed reserve, address user, address indexed on_behalf_of, uint256 amount, uint8 interest_rate_mode, uint256 borrow_rate, uint16 indexed referral_code)
 
 sink:
   type: postgres

@@ -17,6 +17,7 @@ indexer-postgres = { path = "crates/postgres" }
 alloy = { version = "2.9", default-features = false, features = ["std", "reqwest", "reqwest-rustls-tls", "provider-http", "rpc-types", "dyn-abi", "json-abi", "consensus"] }
 anyhow = "1"
 async-trait = "0.1"
+axum = { version = "0.8", default-features = false, features = ["http1", "tokio"] }
 clap = { version = "4", features = ["derive"] }
 futures = "0.3"
 metrics = "0.25"

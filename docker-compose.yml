@@ -9,6 +9,7 @@ services:
       - "127.0.0.1:5433:5432"
     volumes:
       - postgres:/var/lib/postgresql/data
+      - ./docker/postgres/dashboard.sql:/docker-entrypoint-initdb.d/dashboard.sql:ro
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U indexer -h 127.0.0.1"]
       interval: 1s
@@ -52,6 +53,23 @@ services:
       ETH_RPC_URL: ${ETH_RPC_URL:-}
     volumes:
       - ./docker/indexer.yaml:/etc/indexer.yaml:ro
+    depends_on:
+      postgres:
+        condition: service_healthy
+    restart: on-failure
+
+  # Web page with the stored events.
+  dashboard:
+    build: .
+    entrypoint: ["indexer-dashboard"]
+    command: []
+    profiles: [app]
+    environment:
+      DATABASE_URL: postgres://dashboard:dashboard@postgres:5432/indexer
+      LISTEN: 0.0.0.0:8080
+      TOKENS: usdc_transfers=6
+    ports:
+      - "127.0.0.1:8080:8080"
     depends_on:
       postgres:
         condition: service_healthy

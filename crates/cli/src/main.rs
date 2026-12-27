@@ -77,6 +77,7 @@ async fn run(config: Config) -> Result<()> {
     .await
     .context("could not connect to the source")?;
     // Only what decides the stored rows; tuning may change freely.
+    // The dashboard reads the chain and the start from it.
     let fingerprint = format!(
         "evm chain={chain_id} start={start_block} {}",
         processor.fingerprint()

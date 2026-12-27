@@ -1,0 +1,80 @@
+<!doctype html>
+<html lang="ko">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>rust-indexer</title>
+  <link rel="icon" href="data:,">
+  <link rel="stylesheet" href="style.css">
+  <script type="module" src="app.js"></script>
+</head>
+<body>
+  <aside class="tile">
+    <p class="brand">rust-indexer</p>
+    <input id="filter" type="search" placeholder="테이블 찾기" aria-label="테이블 찾기" hidden>
+    <nav id="tables" aria-label="테이블"></nav>
+  </aside>
+
+  <div class="page">
+    <header>
+      <div>
+        <h1 id="title">저장된 이벤트</h1>
+        <p id="status" role="status">불러오는 중</p>
+      </div>
+      <nav id="ranges" aria-label="조회 범위"></nav>
+    </header>
+
+    <main hidden>
+      <section class="tile hero">
+        <div class="summary">
+          <div id="main-figure" class="figure"></div>
+          <dl class="strip">
+            <div class="token"><dt>이벤트</dt><dd id="count"></dd></div>
+            <div><dt>블록당 이벤트</dt><dd id="density"></dd></div>
+            <div><dt>마지막 블록</dt><dd id="last"></dd></div>
+          </dl>
+        </div>
+        <div id="main-chart" class="chart events"></div>
+      </section>
+
+      <div class="tiles two token events">
+        <section class="tile">
+          <h2>금액이 큰 전송</h2>
+          <div id="largest" class="transfers"></div>
+        </section>
+        <section class="tile">
+          <h2>최근 전송</h2>
+          <div id="recent" class="transfers"></div>
+        </section>
+      </div>
+
+      <div class="tiles three token events">
+        <section class="tile">
+          <h2>많이 보낸 주소</h2>
+          <div class="scroll"><table id="senders"></table></div>
+        </section>
+        <section class="tile">
+          <h2>많이 받은 주소</h2>
+          <div class="scroll"><table id="receivers"></table></div>
+        </section>
+        <section class="tile">
+          <h2>이벤트 수</h2>
+          <div id="count-figure" class="figure small"></div>
+          <div id="count-chart" class="chart pills"></div>
+        </section>
+      </div>
+
+      <section id="other" class="tile events">
+        <h2>최근 이벤트</h2>
+        <p class="muted same"></p>
+        <div class="scroll"><table id="latest"></table></div>
+      </section>
+
+      <details class="tile events">
+        <summary>그래프의 값을 표로 보기</summary>
+        <div class="scroll"><table id="buckets"></table></div>
+      </details>
+    </main>
+  </div>
+</body>
+</html>

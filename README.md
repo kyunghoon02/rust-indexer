@@ -120,9 +120,10 @@ crates/
   clickhouse ClickHouse 저장
   cli        YAML 설정, 실행 파일
   bench      벤치마크
+  dashboard  저장한 이벤트를 보여 주는 웹 화면
 k8s/
   base       인덱서 Deployment와 설정
-  local      로컬 클러스터용 DB, 모니터링
+  local      로컬 클러스터용 DB, 모니터링, 웹 대시보드
 ```
 
 여러 블록 범위를 동시에 받아온 뒤 순서를 맞추고, parent hash가 이어지는지 확인한 다음 저장한다. finalized 블록은 묶어서 커밋하고, 아직 바뀔 수 있는 블록은 하나씩 커밋한다.
@@ -225,9 +226,31 @@ docker compose --profile app up -d --build --scale indexer=3
 
 대시보드는 http://localhost:3000/d/indexer 에서 볼 수 있다. `docker kill rust-indexer-indexer-1`로 하나를 죽이면 10초쯤 뒤에 다른 인스턴스가 이어받는다. 저장할 이벤트는 `docker/indexer.yaml`에서 바꾼다.
 
+## 웹 대시보드
+
+저장한 이벤트를 보여 주는 화면이다. 위 명령을 실행하면 같이 뜨고, http://localhost:8080 에서 볼 수 있다. PostgreSQL에 저장할 때만 쓸 수 있다.
+
+![USDC 전송의 블록 구간별 전송량과 이벤트 수, 금액이 큰 전송을 보여 주는 웹 대시보드](docs/dashboard.png)
+
+인덱서가 만든 테이블을 DB에서 찾으므로 이벤트를 바꿔도 화면은 고칠 필요가 없다. 어떤 이벤트든 블록 구간별 개수와 최근 이벤트가 나온다. ERC-20 전송이라면 테이블 이름과 토큰의 소수 자릿수를 `TOKENS`에 적는다. 그러면 전송량, 금액이 큰 전송, 많이 보내고 받은 주소도 나온다. 행을 펼치면 줄여서 보여 준 주소와 큰 숫자를 전부 볼 수 있다.
+
+```yaml
+TOKENS: usdc_transfers=6,dai_transfers=18
+```
+
+빠짐없이 저장된 블록까지만 집계한다. 조회하는 동안 새 블록이 저장돼도 숫자끼리 어긋나지 않도록, 한 화면의 값은 모두 같은 시점의 데이터에서 읽는다.
+
+블록이 많을수록 조회가 오래 걸려서 결과를 잠시 재사용한다. 6시간(1,800블록)은 약 20초, 24시간(7,200블록)은 약 1분 30초, 7일(50,400블록)은 약 10분 동안 같은 값이 나온다. 30일 치 USDC 전송에 해당하는 1,296만 행을 만들어 재 보니 24시간은 약 2초, 7일은 약 9초 걸렸다.
+
+DB에는 읽기만 할 수 있는 `dashboard` 계정으로 접속한다. 이 계정은 DB를 처음 만들 때 생긴다. 전에 만든 DB를 계속 쓴다면 아래처럼 한 번 직접 만들어야 한다. 저장할 이벤트를 DB를 만들 때와 다르게 적으면 인덱서가 실행되지 않으므로([한계](#한계)), 이벤트 설정은 그때 쓰던 것을 유지한다.
+
+```powershell
+Get-Content docker/postgres/dashboard.sql | docker compose exec -T postgres psql -U indexer
+```
+
 ## Kubernetes
 
-[kind](https://kind.sigs.k8s.io)로 만든 로컬 클러스터에 인덱서 3개와 PostgreSQL, Prometheus, Grafana를 띄운다.
+[kind](https://kind.sigs.k8s.io)로 만든 로컬 클러스터에 인덱서 3개와 PostgreSQL, 웹 대시보드, Prometheus, Grafana를 띄운다.
 
 ```powershell
 kind create cluster --name rust-indexer
@@ -238,7 +261,7 @@ kubectl apply -k k8s/local
 kubectl -n indexer port-forward svc/grafana 3000:3000
 ```
 
-대시보드 주소는 위와 같고, 인스턴스가 Pod 이름으로 표시된다. 다 쓴 뒤에는 `kind delete cluster --name rust-indexer`로 지운다.
+Grafana 주소는 위와 같고, 인스턴스가 Pod 이름으로 표시된다. 웹 대시보드는 `kubectl -n indexer port-forward svc/dashboard 8080:8080`을 실행하면 http://localhost:8080 에서 볼 수 있다. 다 쓴 뒤에는 `kind delete cluster --name rust-indexer`로 지운다.
 
 `k8s/base`에는 인덱서만 있다. 다른 클러스터에 배포할 때는 `k8s/base`를 가져다 이미지 주소를 바꾸고, `DATABASE_URL`과 `ETH_RPC_URL`이 든 `indexer` Secret을 만든다. 저장할 이벤트는 `k8s/base/indexer.yaml`에서 바꾼다.
 
@@ -323,7 +346,7 @@ DB가 필요한 테스트와 Anvil에서 실제 reorg를 일으키는 테스트�
 
 ```powershell
 docker compose --profile test up -d --wait
-$env:TEST_DATABASE_URL = "postgres://indexer:indexer@127.0.0.1:5433/indexer"
+$env:TEST_DATABASE_URL = "postgres://indexer:indexer@127.0.0.1:5433/postgres"
 $env:TEST_CLICKHOUSE_URL = "http://indexer:indexer@127.0.0.1:8124/indexer"
 $env:TEST_ANVIL_URL = "http://127.0.0.1:8546"
 cargo test --workspace -- --include-ignored
