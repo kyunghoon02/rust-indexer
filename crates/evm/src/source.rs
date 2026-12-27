@@ -1,8 +1,7 @@
 use std::{
     collections::{HashMap, HashSet},
     future::Future,
-    sync::Mutex,
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 use alloy::{
@@ -14,34 +13,23 @@ use alloy::{
         client::BatchRequest,
         types::{Block, Filter, Header, Log},
     },
-    transports::{RpcError, TransportError, TransportErrorKind},
+    transports::http::reqwest::Url,
 };
 use async_trait::async_trait;
 use futures::future::try_join_all;
-use indexer_core::{
-    AdaptiveSize, BlockHash, BlockRange, BlockRef, Chunk, Heads, Source, SourceError,
-};
-use metrics::{counter, histogram};
-use tokio::sync::Semaphore;
+use indexer_core::{BlockHash, BlockRange, BlockRef, Chunk, Heads, Source, SourceError};
+use metrics::counter;
 use tracing::{debug, warn};
 
-use crate::throttle::Throttle;
+use crate::{
+    endpoints::{Endpoint, Endpoints, Limits, Retries, Slot},
+    failure::Failure,
+};
 
-/// Without a limit, one stalled connection would hang the indexer forever.
-const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
-/// Attempts after an outage. The engine retries as well, but it can only repeat
-/// a whole chunk, which may take many requests.
-const OUTAGE_RETRIES: u32 = 2;
-const OUTAGE_DELAY: Duration = Duration::from_millis(250);
-/// Attempts after a rate limit. Giving up would waste all other requests of the
-/// chunk and so exceed the limit even more. The throttle sets the pace.
-const LIMIT_RETRIES: u32 = 12;
 /// Rate limits in a row after which a batch is assumed to be too large.
 const LIMITS_PER_BATCH: u32 = 4;
 /// Finality advances every few minutes, and an older block is still final.
 const FINALIZED_MAX_AGE: Duration = Duration::from_secs(60);
-/// Header batches start at this size.
-const FIRST_BATCH: u64 = 20;
 
 /// How settled a block must be before it is indexed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -76,12 +64,15 @@ pub struct EventFilter {
 
 #[derive(Debug, Clone)]
 pub struct EvmSourceConfig {
-    pub rpc_url: String,
-    /// Checked against the node, so a wrong URL cannot mix chains.
+    /// The first one is used as long as it keeps up. The others help out when
+    /// it is busy, limits the rate, or is down.
+    pub rpc_urls: Vec<String>,
+    /// Checked against the nodes, so a wrong URL cannot mix chains.
     pub chain_id: u64,
     pub events: Vec<EventFilter>,
     pub finality: Finality,
     pub verification: Verification,
+    /// For each URL.
     pub max_concurrent_requests: usize,
     /// Headers per HTTP request; lowered automatically if the node refuses it.
     /// 1 turns batching off.
@@ -90,48 +81,35 @@ pub struct EvmSourceConfig {
 
 /// Reads the logs of some events.
 pub struct EvmSource {
-    provider: DynProvider,
-    permits: Semaphore,
-    throttle: Throttle,
-    batch: AdaptiveSize,
+    endpoints: Endpoints,
     events: HashSet<EventFilter>,
     contracts: HashSet<Address>,
     topics: HashSet<B256>,
     /// What each event alone adds to a block's bloom filter.
     blooms: Vec<Bloom>,
-    /// The last finalized block and when it was read.
-    finalized: Mutex<Option<(Instant, Option<u64>)>>,
     config: EvmSourceConfig,
 }
 
 impl EvmSource {
     pub async fn connect(config: EvmSourceConfig) -> Result<Self, SourceError> {
         // The parse error is dropped on purpose: URLs often contain API keys.
-        let url = config
-            .rpc_url
-            .parse()
-            .map_err(|_| SourceError::Fatal("rpc_url is not a valid URL".into()))?;
-        let provider = ProviderBuilder::new().connect_http(url).erased();
-        let source = Self::new(provider, config)?;
-
-        let actual = source
-            .call(|| async { source.provider.get_chain_id().await })
-            .await?;
-        if actual != source.config.chain_id {
-            return Err(SourceError::Fatal(format!(
-                "rpc_url serves chain {actual}, but chain_id is {}",
-                source.config.chain_id
-            )));
-        }
+        let connect = |url: &String| {
+            let url: Url = url
+                .parse()
+                .map_err(|_| SourceError::Fatal("rpc_url is not a valid URL".into()))?;
+            let provider = ProviderBuilder::new().connect_http(url.clone()).erased();
+            Ok((url, provider))
+        };
+        let providers = config.rpc_urls.iter().map(connect);
+        let source = Self::new(providers.collect::<Result<_, _>>()?, config)?;
+        source.endpoints.check().await?;
         Ok(source)
     }
 
-    fn new(provider: DynProvider, config: EvmSourceConfig) -> Result<Self, SourceError> {
-        if !(1..=Semaphore::MAX_PERMITS).contains(&config.max_concurrent_requests) {
-            return Err(SourceError::Fatal(
-                "max_concurrent_requests is out of range".into(),
-            ));
-        }
+    fn new(
+        providers: Vec<(Url, DynProvider)>,
+        config: EvmSourceConfig,
+    ) -> Result<Self, SourceError> {
         // An empty filter would match every log of the chain.
         if config.events.is_empty() {
             return Err(SourceError::Fatal("there is no event to index".into()));
@@ -142,130 +120,34 @@ impl EvmSource {
             bloom.accrue_raw_log(event.contract, &[event.topic]);
             bloom
         };
+        let limits = Limits {
+            concurrent_requests: config.max_concurrent_requests,
+            header_batch: config.max_header_batch,
+        };
         Ok(Self {
+            endpoints: Endpoints::new(providers, config.chain_id, limits)?,
             contracts: events.iter().map(|event| event.contract).collect(),
             topics: events.iter().map(|event| event.topic).collect(),
             blooms: events.iter().map(bloom).collect(),
             events,
-            provider,
-            permits: Semaphore::new(config.max_concurrent_requests),
-            throttle: Throttle::new(),
-            batch: AdaptiveSize::new(FIRST_BATCH, config.max_header_batch),
-            finalized: Mutex::default(),
             config,
         })
     }
 
-    /// Sends one request, without retrying.
-    async fn attempt<T>(
-        &self,
-        request: impl Future<Output = Result<T, TransportError>>,
-    ) -> Result<T, Failure> {
-        let _permit = self
-            .permits
-            .acquire()
-            .await
-            .expect("the semaphore is never closed");
-        self.throttle.ready().await;
-        let started = Instant::now();
-        let result = match tokio::time::timeout(REQUEST_TIMEOUT, request).await {
-            Ok(result) => result.map_err(Failure::Rpc),
-            Err(_) => Err(Failure::Timeout),
-        };
-        histogram!("indexer_rpc_seconds").record(started.elapsed());
-        let outcome = result.as_ref().map_or_else(Failure::label, |_| "ok");
-        counter!("indexer_rpc_requests_total", "result" => outcome).increment(1);
-        match &result {
-            Ok(_) => self.throttle.succeeded(),
-            Err(failure) if failure.is_rate_limit() => self.throttle.limited(),
-            Err(_) => {}
-        }
-        result
-    }
-
-    /// Decides whether to send a failed request again, and waits if necessary.
-    async fn should_retry(&self, retries: &mut Retries, failure: &Failure) -> bool {
-        if failure.is_rate_limit() {
-            retries.limits += 1;
-            retries.limits <= LIMIT_RETRIES
-        } else if failure.is_outage() && retries.outages < OUTAGE_RETRIES {
-            debug!(error = self.message(failure), "request failed, retrying");
-            tokio::time::sleep(OUTAGE_DELAY * 2u32.pow(retries.outages)).await;
-            retries.outages += 1;
-            true
-        } else {
-            false
-        }
-    }
-
-    async fn call<T, F>(&self, request: impl Fn() -> F) -> Result<T, SourceError>
-    where
-        F: Future<Output = Result<T, TransportError>>,
-    {
-        let mut retries = Retries::default();
-        loop {
-            match self.attempt(request()).await {
-                Ok(response) => return Ok(response),
-                Err(failure) if self.should_retry(&mut retries, &failure).await => {}
-                Err(failure) => return Err(self.describe(&failure)),
-            }
-        }
-    }
-
-    fn message(&self, failure: &Failure) -> String {
-        redact(&failure.to_string(), &self.config.rpc_url)
-    }
-
-    fn describe(&self, failure: &Failure) -> SourceError {
-        let message = self.message(failure);
-        if failure.is_transient() {
-            SourceError::Transient(message)
-        } else {
-            SourceError::Fatal(message)
-        }
-    }
-
-    async fn find_header(&self, block: BlockNumberOrTag) -> Result<Option<Header>, SourceError> {
-        let block = self
-            .call(|| async { self.provider.get_block_by_number(block).await })
-            .await?;
-        Ok(block.map(|block| block.header))
-    }
-
-    /// The finalized block, or one that was finalized a moment ago.
-    async fn finalized(&self) -> Result<Option<u64>, SourceError> {
-        let known = *self.finalized.lock().unwrap();
-        if let Some((read, number)) = known
-            && read.elapsed() < FINALIZED_MAX_AGE
-        {
-            return Ok(number);
-        }
-        let header = self.find_header(BlockNumberOrTag::Finalized).await?;
-        let number = header.map(|header| header.number);
-        *self.finalized.lock().unwrap() = Some((Instant::now(), number));
-        Ok(number)
-    }
-
     async fn header(&self, block: BlockNumberOrTag) -> Result<Header, SourceError> {
-        self.find_header(block)
-            .await?
-            .ok_or_else(|| missing(&block))
+        let find = |provider: DynProvider| async move {
+            let found = provider.get_block_by_number(block).await?;
+            found.ok_or_else(|| Failure::Missing(format!("block {block}")))
+        };
+        Ok(self.endpoints.call(find).await?.header)
     }
 
     /// Fetches headers in order and checks that adjacent ones are linked.
     async fn headers(&self, numbers: &[u64]) -> Result<Vec<Header>, SourceError> {
-        let batches = numbers.chunks(self.batch.get() as usize);
-        let headers = try_join_all(batches.map(|numbers| self.header_batch(numbers)))
+        let batches = numbers.chunks(self.endpoints.max_batch() as usize);
+        let headers = try_join_all(batches.map(|numbers| self.split_batch(numbers)))
             .await?
             .concat();
-        for (header, number) in headers.iter().zip(numbers) {
-            if header.number != *number {
-                return Err(inconsistent(format!(
-                    "got header {} for block {number}",
-                    header.number
-                )));
-            }
-        }
         for pair in headers.windows(2) {
             if pair[0].number + 1 == pair[1].number && pair[0].hash != pair[1].parent_hash {
                 return Err(inconsistent(format!(
@@ -277,82 +159,129 @@ impl EvmSource {
         Ok(headers)
     }
 
-    /// Fetches headers in one HTTP request, or in several if the node refuses
-    /// a batch of that size.
-    async fn header_batch(&self, numbers: &[u64]) -> Result<Vec<Header>, SourceError> {
+    /// Fetches headers in one HTTP request, or in several if the endpoint does
+    /// not take a batch of that size.
+    async fn split_batch(&self, numbers: &[u64]) -> Result<Vec<Header>, SourceError> {
         let mut headers = Vec::with_capacity(numbers.len());
-        let mut size = numbers.len();
         let mut retries = Retries::default();
         while headers.len() < numbers.len() {
+            let slot = self.endpoints.slot(&retries, 1).await;
+            let endpoint = slot.endpoint;
             let rest = &numbers[headers.len()..];
-            let numbers = &rest[..size.min(rest.len())];
-            if let [number] = numbers {
-                headers.push(self.header((*number).into()).await?);
-                self.batch.succeeded(1);
-                size = self.batch.get() as usize;
-                continue;
-            }
-            match self.attempt(self.send_header_batch(numbers)).await {
+            let numbers = &rest[..rest.len().min(endpoint.batch.get() as usize)];
+            let request = get_blocks(endpoint, numbers);
+            match self.endpoints.attempt(slot, request).await {
                 Ok(blocks) => {
-                    for (block, number) in blocks.into_iter().zip(numbers) {
-                        headers.push(block.ok_or_else(|| missing(number))?.header);
-                    }
-                    self.batch.succeeded(numbers.len() as u64);
+                    headers.extend(blocks.into_iter().map(|block| block.header));
+                    endpoint.batch.succeeded(numbers.len() as u64);
                     retries = Retries::default();
                 }
-                Err(failure) => {
-                    if self.should_retry(&mut retries, &failure).await
-                        && !(failure.is_rate_limit() && retries.limits >= LIMITS_PER_BATCH)
-                    {
-                        continue;
-                    }
-                    if failure.is_outage() {
-                        return Err(self.describe(&failure));
-                    }
+                Err(failure)
+                    if numbers.len() > 1
+                        && (failure.is_refusal()
+                            || failure.is_rate_limit()
+                                && retries.limits + 1 >= LIMITS_PER_BATCH) =>
+                {
                     debug!(
                         size = numbers.len(),
-                        error = self.message(&failure),
+                        error = self.endpoints.message(&failure),
                         "header batch failed, using smaller ones"
                     );
-                    self.batch.failed(numbers.len() as u64);
+                    endpoint.batch.failed(numbers.len() as u64);
                     retries = Retries::default();
                 }
+                Err(failure)
+                    if self
+                        .endpoints
+                        .should_retry(&mut retries, endpoint, &failure) => {}
+                Err(failure) => return Err(self.endpoints.error(&retries, &failure)),
             }
-            size = self.batch.get() as usize;
         }
         Ok(headers)
     }
 
-    async fn send_header_batch(
-        &self,
-        numbers: &[u64],
-    ) -> Result<Vec<Option<Block>>, TransportError> {
-        let mut batch = BatchRequest::new(self.provider.client());
-        let calls = numbers
-            .iter()
-            .map(|&number| {
-                let params = (BlockNumberOrTag::from(number), false);
-                batch.add_call("eth_getBlockByNumber", &params)
-            })
-            .collect::<Result<Vec<_>, _>>()?;
-        batch.send().await?;
-        try_join_all(calls).await
+    /// Sends `request` to one endpoint after another until one takes this many
+    /// blocks.
+    async fn for_blocks<'a, T, F>(
+        &'a self,
+        blocks: u64,
+        request: impl Fn(Slot<'a>) -> F,
+    ) -> Result<T, SourceError>
+    where
+        F: Future<Output = Result<T, Failure>>,
+    {
+        let mut retries = Retries::default();
+        let mut too_large = None;
+        loop {
+            let slot = self.endpoints.slot(&retries, blocks).await;
+            let endpoint = slot.endpoint;
+            let failure = match request(slot).await {
+                Ok(response) => {
+                    endpoint.took(blocks);
+                    return Ok(response);
+                }
+                Err(failure) => failure,
+            };
+            let may_retry = if blocks > 1 && failure.may_be_too_large() {
+                // Others may just answer, so a timeout says little.
+                if !failure.is_outage() {
+                    endpoint.refused(blocks);
+                }
+                too_large = Some(self.endpoints.message(&failure));
+                self.endpoints.exclude(&mut retries, endpoint, blocks)
+            } else {
+                self.endpoints
+                    .should_retry(&mut retries, endpoint, &failure)
+            };
+            if !may_retry {
+                // Splitting may help one endpoint, however the others failed.
+                return Err(too_large.map_or_else(
+                    || self.endpoints.error(&retries, &failure),
+                    SourceError::RangeTooLarge,
+                ));
+            }
+        }
     }
 
     /// Fetches the logs of several blocks with one request.
     async fn range_logs(&self, range: BlockRange) -> Result<Vec<Log>, SourceError> {
-        let filter = self.filter().from_block(range.from).to_block(range.to);
-        let mut retries = Retries::default();
-        loop {
-            match self.attempt(self.provider.get_logs(&filter)).await {
-                Ok(logs) => return Ok(logs),
-                Err(failure) if range.from < range.to && failure.may_be_too_large() => {
-                    return Err(SourceError::RangeTooLarge(self.message(&failure)));
-                }
-                Err(failure) if self.should_retry(&mut retries, &failure).await => {}
-                Err(failure) => return Err(self.describe(&failure)),
+        let filter = &self.filter().from_block(range.from).to_block(range.to);
+        self.for_blocks(range.to - range.from + 1, |slot| {
+            let request = get_logs(slot.endpoint, filter);
+            self.endpoints.attempt(slot, request)
+        })
+        .await
+    }
+
+    /// Fetches the logs of some blocks and the first and last header, all from
+    /// the same endpoint. If it did not have the blocks, it could say that there
+    /// are no logs, and headers from elsewhere would hide that.
+    async fn unverified(&self, range: BlockRange) -> Result<(Vec<Header>, Vec<Log>), SourceError> {
+        let filter = &self.filter();
+        self.for_blocks(range.to - range.from + 1, |slot| async move {
+            let endpoint = slot.endpoint;
+            let header = |slot, number| async move {
+                let numbers = [number];
+                let request = get_blocks(endpoint, &numbers);
+                let mut blocks = self.endpoints.attempt(slot, request).await?;
+                Ok::<_, Failure>(blocks.remove(0).header)
+            };
+            if range.from == range.to {
+                let header = header(slot, range.from).await?;
+                // Asking by hash ties the logs to this header, even during a reorg.
+                let filter = filter.clone().at_block_hash(header.hash);
+                let logs = get_logs(endpoint, &filter);
+                let logs = self.endpoints.attempt(endpoint.slot().await, logs).await?;
+                return Ok((vec![header], logs));
             }
-        }
+            let filter = filter.clone().from_block(range.from).to_block(range.to);
+            let logs = self.endpoints.attempt(slot, get_logs(endpoint, &filter));
+            let first = async { header(endpoint.slot().await, range.from).await };
+            let last = async { header(endpoint.slot().await, range.to).await };
+            let (logs, first, last) = tokio::try_join!(logs, first, last)?;
+            Ok((vec![first, last], logs))
+        })
+        .await
     }
 
     fn filter(&self) -> Filter {
@@ -470,21 +399,20 @@ impl EvmSource {
     /// that the receipts are complete.
     async fn logs_from_receipts(&self, header: &Header) -> Result<Vec<Log>, SourceError> {
         let number = header.number;
+        let find = |provider: DynProvider| async move {
+            let block = BlockId::hash(header.hash);
+            let found = provider.get_block_receipts(block).await?;
+            found.ok_or_else(|| Failure::Missing(format!("receipts of block {number}")))
+        };
         let receipts = self
-            .call(|| async {
-                self.provider
-                    .get_block_receipts(BlockId::hash(header.hash))
-                    .await
-            })
+            .endpoints
+            .call(find)
             .await
             .map_err(|error| match error {
                 SourceError::Fatal(error) => SourceError::Fatal(format!(
                     "eth_getBlockReceipts failed, which `verify` needs: {error}"
                 )),
                 transient => transient,
-            })?
-            .ok_or_else(|| {
-                SourceError::Transient(format!("node does not have receipts of block {number}"))
             })?;
 
         let hashed: Vec<_> = receipts
@@ -522,30 +450,38 @@ impl Source for EvmSource {
 
     async fn heads(&self) -> Result<Heads, SourceError> {
         let tag = match self.config.finality {
-            Finality::Finalized => BlockNumberOrTag::Finalized,
+            Finality::Finalized => {
+                let block = self.endpoints.finalized(Duration::ZERO).await?;
+                let block = block.ok_or_else(|| {
+                    SourceError::Transient("node does not have a finalized block".into())
+                })?;
+                return Ok(Heads {
+                    head: block.number,
+                    hash: Some(block.hash),
+                    finalized: Some(block.number),
+                });
+            }
             Finality::Safe => BlockNumberOrTag::Safe,
             Finality::Confirmations(0) => BlockNumberOrTag::Latest,
             Finality::Confirmations(depth) => {
-                let latest = self.call(|| async { self.provider.get_block_number().await });
-                let (latest, finalized) = tokio::try_join!(latest, self.finalized())?;
+                let latest = self
+                    .endpoints
+                    .call(|provider| async move { Ok(provider.get_block_number().await?) });
+                let finalized = self.endpoints.finalized(FINALIZED_MAX_AGE);
+                let (latest, finalized) = tokio::try_join!(latest, finalized)?;
                 return Ok(Heads {
                     head: latest.saturating_sub(depth),
                     hash: None,
-                    finalized,
+                    finalized: finalized.map(|block| block.number),
                 });
             }
         };
-        let (header, finalized) = if tag == BlockNumberOrTag::Finalized {
-            let header = self.header(tag).await?;
-            let number = header.number;
-            (header, Some(number))
-        } else {
-            tokio::try_join!(self.header(tag), self.finalized())?
-        };
+        let finalized = self.endpoints.finalized(FINALIZED_MAX_AGE);
+        let (header, finalized) = tokio::try_join!(self.header(tag), finalized)?;
         Ok(Heads {
             head: header.number,
             hash: Some(BlockHash(header.hash.0)),
-            finalized,
+            finalized: finalized.map(|block| block.number),
         })
     }
 
@@ -557,14 +493,11 @@ impl Source for EvmSource {
     async fn fetch(&self, range: BlockRange) -> Result<Chunk<Log>, SourceError> {
         let verification = self.config.verification;
         let single = range.from == range.to;
-        // Two headers are enough to link chunks of finalized blocks.
-        let numbers: Vec<u64> = if single || verification != Verification::None {
-            (range.from..=range.to).collect()
-        } else {
-            vec![range.from, range.to]
-        };
+        let numbers: Vec<u64> = (range.from..=range.to).collect();
 
-        let (headers, mut logs) = if verification == Verification::Receipts {
+        let (headers, mut logs) = if verification == Verification::None {
+            self.unverified(range).await?
+        } else if verification == Verification::Receipts {
             let headers = self.headers(&numbers).await?;
             let logs = try_join_all(headers.iter().map(|header| self.logs_from_receipts(header)));
             let logs = logs.await?.concat();
@@ -572,8 +505,9 @@ impl Source for EvmSource {
         } else if single {
             // Asking by hash ties the logs to this header, even during a reorg.
             let headers = self.headers(&numbers).await?;
-            let filter = self.filter().at_block_hash(headers[0].hash);
-            let logs = self.call(|| self.provider.get_logs(&filter)).await?;
+            let filter = &self.filter().at_block_hash(headers[0].hash);
+            let find = |provider: DynProvider| async move { Ok(provider.get_logs(filter).await?) };
+            let logs = self.endpoints.call(find).await?;
             (headers, logs)
         } else {
             // The logs go first in the queue for permits: if the node refuses
@@ -602,9 +536,35 @@ impl Source for EvmSource {
     }
 }
 
-/// Behind a load balancer, one node can lag the one that gave the head.
-fn missing(block: &impl std::fmt::Display) -> SourceError {
-    SourceError::Transient(format!("node does not have block {block}"))
+async fn get_logs(endpoint: &Endpoint, filter: &Filter) -> Result<Vec<Log>, Failure> {
+    Ok(endpoint.provider.get_logs(filter).await?)
+}
+
+/// Fetches blocks without their transactions in one HTTP request.
+async fn get_blocks(endpoint: &Endpoint, numbers: &[u64]) -> Result<Vec<Block>, Failure> {
+    let provider = &endpoint.provider;
+    let blocks: Vec<Option<Block>> = if let [number] = numbers {
+        vec![provider.get_block_by_number((*number).into()).await?]
+    } else {
+        let mut batch = BatchRequest::new(provider.client());
+        let calls = numbers
+            .iter()
+            .map(|&number| {
+                let params = (BlockNumberOrTag::from(number), false);
+                batch.add_call("eth_getBlockByNumber", &params)
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        batch.send().await?;
+        try_join_all(calls).await?
+    };
+    let blocks = blocks.into_iter().zip(numbers);
+    blocks
+        .map(|(block, number)| {
+            block
+                .filter(|block| block.header.number == *number)
+                .ok_or_else(|| Failure::Missing(format!("block {number}")))
+        })
+        .collect()
 }
 
 /// Another attempt may reach a healthy node.
@@ -612,123 +572,11 @@ fn inconsistent(problem: impl std::fmt::Display) -> SourceError {
     SourceError::Transient(format!("node returned inconsistent data: {problem}"))
 }
 
-/// Failed attempts of one request.
-#[derive(Debug, Default)]
-struct Retries {
-    outages: u32,
-    limits: u32,
-}
-
-#[derive(Debug)]
-enum Failure {
-    Timeout,
-    Rpc(TransportError),
-}
-
-impl std::fmt::Display for Failure {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Timeout => write!(f, "no response within {REQUEST_TIMEOUT:?}"),
-            Self::Rpc(error) => error.fmt(f),
-        }
-    }
-}
-
-impl Failure {
-    /// Kind of failure, for metrics.
-    fn label(&self) -> &'static str {
-        if self.is_rate_limit() {
-            "rate_limited"
-        } else if self.is_outage() {
-            "outage"
-        } else {
-            "refused"
-        }
-    }
-
-    /// The same request may work later.
-    fn is_transient(&self) -> bool {
-        match self {
-            Self::Rpc(RpcError::ErrorResp(payload)) => payload.is_retry_err(),
-            Self::Rpc(RpcError::Transport(kind)) if kind.is_retry_err() => true,
-            _ => self.is_outage(),
-        }
-    }
-
-    fn is_rate_limit(&self) -> bool {
-        self.is_transient() && !self.is_outage() && !self.is_unanswered()
-    }
-
-    /// The node could not be reached or is broken, whatever we ask for.
-    fn is_outage(&self) -> bool {
-        match self {
-            Self::Timeout => true,
-            // Connection failures arrive as `Custom`, which alloy does not retry.
-            Self::Rpc(RpcError::Transport(TransportErrorKind::Custom(_))) => true,
-            Self::Rpc(RpcError::Transport(kind)) => {
-                matches!(status(kind), Some(408 | 500..=599))
-            }
-            // For example an HTML error page or a truncated body.
-            Self::Rpc(RpcError::DeserError { .. } | RpcError::NullResp) => true,
-            Self::Rpc(_) => false,
-        }
-    }
-
-    /// A batch got no answer for some call. This is also how a single error
-    /// without an id arrives, with which some nodes refuse a whole batch.
-    fn is_unanswered(&self) -> bool {
-        matches!(
-            self,
-            Self::Rpc(RpcError::Transport(
-                TransportErrorKind::MissingBatchResponse(_)
-            ))
-        )
-    }
-
-    /// Whether a log request for fewer blocks could work. Providers word their
-    /// limits in many ways, so every refusal counts unless it is clearly about
-    /// something else. If that is wrong, a few more requests bring it down to
-    /// one block, where the original error is reported.
-    fn may_be_too_large(&self) -> bool {
-        match self {
-            // The node was still searching.
-            Self::Timeout => true,
-            Self::Rpc(RpcError::ErrorResp(payload)) => {
-                // Some report too many results with the code for rate limits.
-                let message = payload.message.to_lowercase();
-                !payload.is_retry_err()
-                    || ["results", "range", "response size", "too many logs"]
-                        .iter()
-                        .any(|phrase| message.contains(phrase))
-            }
-            Self::Rpc(RpcError::Transport(kind)) => {
-                matches!(status(kind), Some(400 | 413 | 422 | 504))
-            }
-            Self::Rpc(_) => false,
-        }
-    }
-}
-
-fn status(error: &TransportErrorKind) -> Option<u16> {
-    match error {
-        TransportErrorKind::HttpError(error)
-        | TransportErrorKind::HttpErrorWithRetryAfter { error, .. } => Some(error.status),
-        _ => None,
-    }
-}
-
-/// HTTP client errors quote the URL, which often contains an API key.
-fn redact(message: &str, rpc_url: &str) -> String {
-    message
-        .replace(rpc_url, "<rpc_url>")
-        .replace(rpc_url.trim_end_matches('/'), "<rpc_url>")
-}
-
 #[cfg(test)]
 mod tests {
     use std::{
         collections::BTreeMap,
-        sync::{Arc, Mutex},
+        sync::{Arc, Mutex, atomic::Ordering::Relaxed},
         task::{Context, Poll},
     };
 
@@ -738,10 +586,10 @@ mod tests {
         providers::mock::{Asserter, MockTransport},
         rpc::{
             client::RpcClient,
-            json_rpc::{ErrorPayload, RequestPacket, ResponsePacket},
+            json_rpc::{RequestPacket, ResponsePacket},
             types::TransactionReceipt,
         },
-        transports::TransportFut,
+        transports::{TransportError, TransportErrorKind, TransportFut},
     };
     use serde_json::{Value, json};
     use tower::Service;
@@ -771,6 +619,13 @@ mod tests {
         outage: usize,
         /// Refuses this many of the next HTTP requests because of a rate limit.
         limited: usize,
+        /// Before each response.
+        delay: Duration,
+        chain: &'static str,
+        /// `None` on chains without finality.
+        finalized: Option<u64>,
+        /// Refuses all requests because of a wrong API key.
+        denied: bool,
     }
 
     fn hash(number: u64) -> B256 {
@@ -840,6 +695,10 @@ mod tests {
                 max_range: u64::MAX,
                 outage: 0,
                 limited: 0,
+                delay: Duration::ZERO,
+                chain: "0x1",
+                finalized: Some(12),
+                denied: false,
             })))
         }
 
@@ -857,6 +716,11 @@ mod tests {
             self.0.lock().unwrap().methods.len()
         }
 
+        fn provider(&self) -> DynProvider {
+            let client = RpcClient::new(self.clone(), true);
+            ProviderBuilder::new().connect_client(client).erased()
+        }
+
         fn source(&self, finality: Finality, verification: Verification) -> EvmSource {
             self.source_of(&[(CONTRACT, TOPIC)], finality, verification)
         }
@@ -868,10 +732,8 @@ mod tests {
             verification: Verification,
         ) -> EvmSource {
             let events = events.iter();
-            let client = RpcClient::new(self.clone(), true);
-            let provider = ProviderBuilder::new().connect_client(client).erased();
             let config = EvmSourceConfig {
-                rpc_url: "https://rpc.example".into(),
+                rpc_urls: vec!["https://rpc.example/key".into()],
                 chain_id: 1,
                 events: events
                     .map(|&(contract, topic)| EventFilter { contract, topic })
@@ -881,7 +743,10 @@ mod tests {
                 max_concurrent_requests: 2,
                 max_header_batch: 100,
             };
-            EvmSource::new(provider, config).unwrap()
+            let url = config.rpc_urls[0].parse().unwrap();
+            let source = EvmSource::new(vec![(url, self.provider())], config).unwrap();
+            source.endpoints.list[0].serves_chain.store(true, Relaxed);
+            source
         }
 
         fn respond(&self, method: &str, params: &Value) -> Result<Value, &'static str> {
@@ -893,14 +758,16 @@ mod tests {
             };
             Ok(match method {
                 "eth_blockNumber" => json!("0x14"),
+                "eth_chainId" => json!(state.chain),
                 "eth_getBlockByNumber" => {
                     let number = match params[0].as_str().unwrap() {
-                        "finalized" => 12,
-                        "safe" => 15,
-                        "latest" => 20,
-                        _ => number(&params[0]),
+                        "finalized" => state.finalized,
+                        "safe" => Some(15),
+                        "latest" => Some(20),
+                        _ => Some(number(&params[0])),
                     };
-                    json!(state.blocks.get(&number).map(|(block, _)| block))
+                    let found = number.and_then(|number| state.blocks.get(&number));
+                    json!(found.map(|(block, _)| block))
                 }
                 "eth_getLogs" => {
                     let filter = &params[0];
@@ -940,9 +807,10 @@ mod tests {
                         .blocks
                         .values()
                         .find(|(block, _)| Some(&*block.header.hash.to_string()) == hash)
-                        .map(|(_, receipts)| receipts.clone())
-                        .unwrap();
-                    (state.tamper_receipts)(&mut receipts);
+                        .map(|(_, receipts)| receipts.clone());
+                    if let Some(receipts) = &mut receipts {
+                        (state.tamper_receipts)(receipts);
+                    }
                     json!(receipts)
                 }
                 _ => panic!("unexpected {method}"),
@@ -964,6 +832,10 @@ mod tests {
             {
                 let mut state = self.0.lock().unwrap();
                 state.batches.push(requests.len());
+                if state.denied {
+                    let error = TransportErrorKind::http_error(401, String::new());
+                    return Box::pin(async { Err(error) });
+                }
                 if state.outage > 0 {
                     state.outage -= 1;
                     let error = TransportErrorKind::http_error(502, String::new());
@@ -990,7 +862,12 @@ mod tests {
                     Err(message) => asserter.push_failure_msg(message),
                 }
             }
-            MockTransport::new(asserter).call(packet)
+            let delay = self.0.lock().unwrap().delay;
+            let response = MockTransport::new(asserter).call(packet);
+            Box::pin(async move {
+                tokio::time::sleep(delay).await;
+                response.await
+            })
         }
     }
 
@@ -1114,12 +991,270 @@ mod tests {
     async fn short_outages_are_ridden_out_without_shrinking_batches() {
         let node = Node::new();
         let source = node.source(Finality::Finalized, Verification::Bloom);
-        let before = source.batch.get();
+        let before = source.endpoints.max_batch();
         node.edit(|state| state.outage = 2);
         source.fetch(BlockRange { from: 6, to: 12 }).await.unwrap();
-        assert_eq!(source.batch.get(), before);
+        assert_eq!(source.endpoints.max_batch(), before);
 
         node.edit(|state| state.outage = 100);
+        let error = source.fetch(RANGE).await.unwrap_err();
+        assert!(matches!(error, SourceError::Transient(_)), "{error}");
+    }
+
+    /// A source with one endpoint for each node.
+    fn source_of_all(nodes: &[&Node], verification: Verification) -> EvmSource {
+        let config = nodes[0]
+            .source(Finality::Confirmations(0), verification)
+            .config;
+        let url = |index| format!("https://user:pw@rpc{index}.example/key#key");
+        let providers = nodes.iter().enumerate();
+        let providers =
+            providers.map(|(index, node)| (url(index).parse().unwrap(), node.provider()));
+        EvmSource::new(providers.collect(), config).unwrap()
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn other_endpoints_help_out() {
+        const LAST: BlockRange = BlockRange { from: 10, to: 10 };
+        type Trouble = fn(&mut State);
+        // For each trouble, whether it only concerns ranges of blocks.
+        let troubles: [(Trouble, bool); 6] = [
+            (|state| state.outage = usize::MAX, false),
+            (|state| state.limited = usize::MAX, false),
+            (|state| state.denied = true, false),
+            (|state| state.max_range = 2, true),
+            // Without older blocks, or without their receipts.
+            (|state| state.blocks.retain(|number, _| *number > 12), false),
+            (|state| state.max_batch = 0, false),
+        ];
+        for mode in MODES {
+            for (index, (trouble, only_ranges)) in troubles.into_iter().enumerate() {
+                let (first, second) = (Node::new(), Node::new());
+                let source = source_of_all(&[&first, &second], mode);
+                source.endpoints.check().await.unwrap();
+                // One endpoint is enough as long as it keeps up.
+                source.block_hash(10).await.unwrap();
+                assert_eq!(second.requests(), 1);
+
+                first.edit(trouble);
+                let started = tokio::time::Instant::now();
+                let chunk = source.fetch(RANGE).await.unwrap();
+                assert_eq!(positions(&chunk), COMPLETE, "{mode:?} {index}");
+                let chunk = source.fetch(LAST).await.unwrap();
+                assert_eq!(positions(&chunk), COMPLETE[..1], "{mode:?} {index}");
+                assert_eq!(started.elapsed(), Duration::ZERO, "{mode:?} {index}");
+                assert!(only_ranges || second.requests() > 3, "{mode:?} {index}");
+            }
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn endpoints_without_the_finalized_block_are_not_used() {
+        let troubles: [fn(&mut State); 2] = [
+            // It lags, and would return the logs up to block 12 without an error.
+            |state| state.blocks.retain(|number, _| *number <= 12),
+            // It is on another fork.
+            |state| state.blocks.get_mut(&14).unwrap().0.header.hash = hash(99),
+        ];
+        let range = BlockRange { from: 10, to: 14 };
+        for trouble in troubles {
+            for mode in MODES {
+                let (first, second) = (Node::new(), Node::new());
+                first.edit(|state| state.finalized = Some(14));
+                second.edit(trouble);
+                let source = source_of_all(&[&first, &second], mode);
+                assert_eq!(source.heads().await.unwrap().finalized, Some(14));
+                // Now it is the turn of the second one.
+                first.edit(|state| state.outage = 1);
+                let chunk = source.fetch(range).await.unwrap();
+                assert_eq!(
+                    positions(&chunk),
+                    [(10, 1), (11, 1), (11, 3), (13, 1), (14, 1), (14, 3)],
+                    "{mode:?}"
+                );
+                assert_eq!(chunk.last.hash, BlockHash(hash(14).0));
+                assert!(second.requests() > 1, "{mode:?}");
+                assert_eq!(second.calls("eth_getLogs"), 0, "{mode:?}");
+                assert_eq!(second.calls("eth_getBlockReceipts"), 0, "{mode:?}");
+            }
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_endpoint_is_checked_again_after_an_outage() {
+        let (first, second) = (Node::new(), Node::new());
+        let source = source_of_all(&[&first, &second], Verification::Bloom);
+        source.heads().await.unwrap();
+        // It comes back as another node, which is still syncing.
+        first.edit(|state| state.outage = 1);
+        source.block_hash(11).await.unwrap();
+        first.edit(|state| state.blocks.retain(|number, _| *number < 12));
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let before = first.requests();
+        source.fetch(RANGE).await.unwrap();
+        assert_eq!(first.requests(), before + 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_finalized_block_comes_from_any_endpoint_and_never_goes_back() {
+        let (first, second) = (Node::new(), Node::new());
+        first.edit(|state| state.finalized = None);
+        let source = source_of_all(&[&first, &second], Verification::Bloom);
+        assert_eq!(source.heads().await.unwrap().finalized, Some(12));
+        for finalized in [Some(9), None] {
+            second.edit(|state| state.finalized = finalized);
+            tokio::time::sleep(2 * FINALIZED_MAX_AGE).await;
+            assert_eq!(source.heads().await.unwrap().finalized, Some(12));
+        }
+        // Some chains have none.
+        let source = source_of_all(&[&first, &second], Verification::Bloom);
+        assert_eq!(source.heads().await.unwrap().finalized, None);
+        second.edit(|state| state.denied = true);
+        let source = source_of_all(&[&first, &second], Verification::Bloom);
+        assert_eq!(source.heads().await.unwrap().finalized, None);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_range_is_split_even_if_other_endpoints_fail_otherwise() {
+        let limited: fn(&mut State) = |state| state.max_range = 2;
+        let denied: fn(&mut State) = |state| state.denied = true;
+        for mode in [Verification::None, Verification::Bloom] {
+            for edits in [[limited, denied], [denied, limited]] {
+                let nodes = [Node::new(), Node::new()];
+                let source = source_of_all(&[&nodes[0], &nodes[1]], mode);
+                source.endpoints.check().await.unwrap();
+                nodes[0].edit(edits[0]);
+                nodes[1].edit(edits[1]);
+                let error = source.fetch(RANGE).await.unwrap_err();
+                assert!(matches!(error, SourceError::RangeTooLarge(_)), "{error}");
+                source.fetch(BlockRange { from: 10, to: 11 }).await.unwrap();
+            }
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_endpoint_that_is_down_is_only_tried_now_and_then() {
+        let (first, second) = (Node::new(), Node::new());
+        let source = source_of_all(&[&first, &second], Verification::Bloom);
+        first.edit(|state| state.outage = usize::MAX);
+        source.endpoints.check().await.unwrap();
+        let tries = || first.0.lock().unwrap().batches.len();
+        let before = tries();
+        for _ in 0..3_600 {
+            source.block_hash(10).await.unwrap();
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+        let tried = tries() - before;
+        assert!((55..70).contains(&tried), "{tried} requests in an hour");
+
+        // Once it is back, its chain is checked before anything else.
+        first.edit(|state| {
+            state.outage = 0;
+            state.chain = "0x2";
+        });
+        let mut result = Ok(BlockHash([0; 32]));
+        for _ in 0..120 {
+            result = source.block_hash(10).await;
+            if result.is_err() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+        let error = result.unwrap_err();
+        assert!(matches!(error, SourceError::Fatal(_)), "{error}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn endpoints_are_checked_at_the_start() {
+        let check = async |edit: fn(&mut State), nodes: &[&Node]| {
+            nodes[0].edit(edit);
+            let source = source_of_all(nodes, Verification::Bloom);
+            source.endpoints.check().await
+        };
+        let wrong_chain: fn(&mut State) = |state| state.chain = "0x2";
+        let down: fn(&mut State) = |state| state.outage = usize::MAX;
+        let denied: fn(&mut State) = |state| state.denied = true;
+
+        let Err(SourceError::Fatal(error)) =
+            check(wrong_chain, &[&Node::new(), &Node::new()]).await
+        else {
+            panic!("chains must not be mixed");
+        };
+        assert_eq!(error, "rpc0.example serves chain 2, but chain_id is 1");
+        for edit in [down, denied] {
+            check(edit, &[&Node::new(), &Node::new()]).await.unwrap();
+        }
+        let error = check(down, &[&Node::new()]).await.unwrap_err();
+        assert!(matches!(error, SourceError::Transient(_)), "{error}");
+        let error = check(denied, &[&Node::new()]).await.unwrap_err();
+        assert!(matches!(error, SourceError::Fatal(_)), "{error}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_endpoint_that_is_down_does_not_hold_up_the_others() {
+        let (first, second) = (Node::new(), Node::new());
+        let source = source_of_all(&[&first, &second], Verification::Bloom);
+        second.edit(|state| state.outage = usize::MAX);
+        source.endpoints.check().await.unwrap();
+        // Until the second one is only tried once a minute.
+        for _ in 0..600 {
+            let _ = source.block_hash(21).await;
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+        // The first one does not have the newest block yet.
+        let started = tokio::time::Instant::now();
+        let error = source.block_hash(21).await.unwrap_err();
+        assert!(matches!(error, SourceError::Transient(_)), "{error}");
+        assert_eq!(started.elapsed(), Duration::ZERO);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_endpoint_is_used_again_once_it_has_recovered() {
+        let (first, second) = (Node::new(), Node::new());
+        // The first one no longer has old blocks, but it is always free.
+        first.edit(|state| state.blocks.retain(|number, _| *number > 12));
+        second.edit(|state| state.outage = usize::MAX);
+        let source = source_of_all(&[&first, &second], Verification::Bloom);
+        source.endpoints.check().await.unwrap();
+        source.block_hash(10).await.unwrap_err();
+        second.edit(|state| state.outage = 0);
+        tokio::time::sleep(Duration::from_secs(60)).await;
+        assert_eq!(source.block_hash(10).await.unwrap().0, hash(10).0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_check_from_before_an_outage_does_not_count() {
+        let (first, second) = (Node::new(), Node::new());
+        second.edit(|state| state.finalized = None);
+        let source = source_of_all(&[&second, &first], Verification::Bloom);
+        source.endpoints.check().await.unwrap();
+        source.heads().await.unwrap();
+        // One check of the finalized block is slow, and meanwhile another
+        // request fails.
+        second.edit(|state| state.delay = Duration::from_secs(1));
+        let slow = source.endpoints.list[0].slot().await;
+        let slow = source.endpoints.attempt(slow, async { Ok(()) });
+        let failing = async {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            second.edit(|state| state.outage = 1);
+            let endpoint = &source.endpoints.list[0];
+            get_blocks(endpoint, &[10]).await.unwrap_err();
+            endpoint.failed();
+        };
+        let before = second.calls("eth_getBlockByNumber");
+        let (result, ()) = tokio::join!(slow, failing);
+        result.unwrap();
+        // So it is checked a second time before it is used.
+        assert_eq!(second.calls("eth_getBlockByNumber"), before + 2);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_refusal_is_not_final_while_another_endpoint_is_down() {
+        let (first, second) = (Node::new(), Node::new());
+        let source = source_of_all(&[&first, &second], Verification::Bloom);
+        source.endpoints.check().await.unwrap();
+        first.edit(|state| state.outage = usize::MAX);
+        second.edit(|state| state.denied = true);
         let error = source.fetch(RANGE).await.unwrap_err();
         assert!(matches!(error, SourceError::Transient(_)), "{error}");
     }
@@ -1129,12 +1264,15 @@ mod tests {
         for mode in MODES {
             let node = Node::new();
             let source = node.source(Finality::Finalized, mode);
-            node.edit(|state| state.limited = 15);
+            // Without verification, all requests go to one endpoint and are
+            // repeated together. Otherwise each has its own number of retries.
+            let limited = if mode == Verification::None { 10 } else { 15 };
+            node.edit(|state| state.limited = limited);
             let chunk = source.fetch(RANGE).await.unwrap();
             assert_eq!(positions(&chunk), COMPLETE);
-            // 15 refusals, and no more than the usual 6 requests otherwise.
+            // No more than the usual 6 requests otherwise.
             let used = node.0.lock().unwrap().batches.len();
-            assert!(used <= 15 + 6, "{used} requests for {mode:?}");
+            assert!(used <= limited + 6, "{used} requests for {mode:?}");
         }
     }
 
@@ -1167,7 +1305,7 @@ mod tests {
             state.max_batch = 1;
         });
         let source = node.source(Finality::Finalized, Verification::Bloom);
-        source.batch.failed(2);
+        source.endpoints.list[0].batch.failed(2);
         let range = BlockRange { from: 6, to: 20 };
         source.fetch(range).await.unwrap_err();
         // At most the other of the two concurrent requests.
@@ -1290,83 +1428,25 @@ mod tests {
                 finalized: Some(12),
             };
             assert_eq!(source.heads().await.unwrap(), expected);
-            // From then on, one request is enough.
+            // Once the finalized block was checked, one request is enough.
+            source.heads().await.unwrap();
             let before = node.requests();
             assert_eq!(source.heads().await.unwrap(), expected);
             assert_eq!(node.requests() - before, 1, "{finality:?}");
         }
     }
 
-    fn payload(code: i64, message: &'static str) -> Failure {
-        Failure::Rpc(RpcError::ErrorResp(ErrorPayload {
-            code,
-            message: message.into(),
-            data: None,
-        }))
-    }
-
-    /// Responses of public endpoints, recorded in December 2026.
     #[test]
-    fn real_refusals_are_recognized() {
-        for (code, message) in [
-            (35, "ranges over 100 blocks are not supported on free plan"),
-            (-32602, "eth_getLogs is limited to 0 - 50 blocks range"),
-            (
-                -32602,
-                "query returns too many logs, narrow your filter: 20000",
-            ),
-            // This code usually stands for a rate limit.
-            (
-                -32005,
-                "query returned more than 10000 results. Try with this block range [0x1, 0x2].",
-            ),
-        ] {
-            assert!(payload(code, message).may_be_too_large(), "{message}");
+    fn errors_hide_the_urls() {
+        let urls = ["https://rpc.example", "https://rpc.example/key"];
+        let node = Node::new();
+        let config = node.source(Finality::Finalized, Verification::None).config;
+        let providers = urls.map(|url| (url.parse().unwrap(), node.provider()));
+        let source = EvmSource::new(providers.into(), config).unwrap();
+        for url in urls {
+            let error = TransportErrorKind::custom_str(&format!("request to {url} failed"));
+            let message = source.endpoints.message(&Failure::Rpc(error));
+            assert_eq!(message, "request to <rpc_url> failed");
         }
-        for message in [
-            "Rate limit exceeded. To obtain higher limits, please request a personal token",
-            "Rate limit exceeded on Nodies public endpoints. For higher limits, create a free account",
-        ] {
-            let failure = payload(-32005, message);
-            assert!(
-                failure.is_transient() && !failure.may_be_too_large(),
-                "{message}"
-            );
-            assert!(!failure.is_outage(), "{message}");
-        }
-        for (code, message) in [
-            (
-                31,
-                "Batch of more than 3 requests are not allowed on free plan",
-            ),
-            (-32044, "Too many requests in a batch. Max allowed: 10"),
-        ] {
-            assert!(!payload(code, message).is_outage(), "{message}");
-        }
-    }
-
-    #[test]
-    fn http_errors_are_classified_and_hide_the_url() {
-        for (code, transient, outage, too_large) in [
-            (400, false, false, true),
-            (401, false, false, false),
-            (413, false, false, true),
-            (429, true, false, false),
-            (502, true, true, false),
-            (504, true, true, true),
-        ] {
-            let failure = Failure::Rpc(TransportErrorKind::http_error(code, String::new()));
-            assert_eq!(failure.is_transient(), transient, "{code}");
-            assert_eq!(failure.is_outage(), outage, "{code}");
-            assert_eq!(failure.may_be_too_large(), too_large, "{code}");
-        }
-
-        let source = Node::new().source(Finality::Finalized, Verification::None);
-        let url = &source.config.rpc_url;
-        let error = TransportErrorKind::custom_str(&format!("sending request for url ({url})"));
-        let SourceError::Transient(message) = source.describe(&Failure::Rpc(error)) else {
-            panic!("connection errors must be retried");
-        };
-        assert_eq!(message, "sending request for url (<rpc_url>)");
     }
 }

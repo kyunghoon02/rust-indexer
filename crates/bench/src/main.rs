@@ -221,7 +221,7 @@ async fn source(
     verification: Verification,
 ) -> Result<EvmSource> {
     let config = EvmSourceConfig {
-        rpc_url: server.url.clone(),
+        rpc_urls: vec![server.url.clone()],
         chain_id: 1,
         events: events.filters(),
         finality: Finality::Finalized,

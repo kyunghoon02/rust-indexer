@@ -6,6 +6,9 @@ name: stablecoins
 source:
   type: evm
   chain_id: 1
+  # Several URLs can be given, separated by commas. The first one is used as long
+  # as it keeps up. The others help out when it is busy, limits the rate, or is
+  # down. All must serve the same chain.
   rpc_url: ${ETH_RPC_URL}
   start_block: 20000000
   # Leave out to keep following the chain.
@@ -16,6 +19,7 @@ source:
   # Detect logs that the node leaves out without an error:
   # none | bloom (reads every header) | receipts (full proof, heavy)
   verify: bloom
+  # For each URL.
   max_concurrent_requests: 8
   # Headers per HTTP request, lowered automatically if the node refuses it.
   # 1 turns batching off.
