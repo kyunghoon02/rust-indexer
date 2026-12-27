@@ -18,6 +18,14 @@ const BUCKETS: i64 = 24;
 /// For a whole request, including the time it waits for another one.
 const TIMEOUT: Duration = Duration::from_secs(30);
 
+#[derive(Debug, PartialEq, Eq, Serialize)]
+pub struct StoredTable {
+    pub name: String,
+    /// PostgreSQL's estimate, once it has analyzed the table. Counting would
+    /// read all of it.
+    pub rows: Option<i64>,
+}
+
 #[derive(Debug, Serialize)]
 pub struct Events {
     pub chain: Option<i64>,
@@ -61,6 +69,7 @@ pub struct Column {
 pub struct Event {
     pub block: i64,
     pub tx: String,
+    pub log_index: i64,
     pub values: Vec<String>,
 }
 
@@ -121,16 +130,25 @@ impl Database {
         }
     }
 
-    pub async fn tables(&self) -> sqlx::Result<Vec<String>> {
-        let tables = sqlx::query_scalar("SELECT table_name FROM _indexer_tables ORDER BY 1")
-            .fetch_all(&self.pool)
-            .await;
+    pub async fn tables(&self) -> sqlx::Result<Vec<StoredTable>> {
+        let tables = sqlx::query_as::<_, (String, Option<i64>)>(
+            "SELECT table_name, NULLIF(reltuples, -1)::bigint
+             FROM _indexer_tables
+             LEFT JOIN pg_class ON pg_class.oid = to_regclass(quote_ident(table_name))
+             ORDER BY 1",
+        )
+        .fetch_all(&self.pool)
+        .await;
         match tables {
             // The indexer has not created its tables yet.
             Err(sqlx::Error::Database(error)) if error.code().as_deref() == Some("42P01") => {
                 Ok(vec![])
             }
-            tables => tables,
+            tables => {
+                let tables = tables?.into_iter();
+                let tables = tables.map(|(name, rows)| StoredTable { name, rows });
+                Ok(tables.collect())
+            }
         }
     }
 
@@ -155,7 +173,12 @@ impl Database {
         blocks: i64,
     ) -> Result<Option<Arc<Events>>, Arc<sqlx::Error>> {
         let arrived = Instant::now();
-        if !self.tables().await?.iter().any(|name| name == table) {
+        if !self
+            .tables()
+            .await?
+            .iter()
+            .any(|stored| stored.name == table)
+        {
             return Ok(None);
         }
         let key = (table.to_owned(), blocks);
@@ -339,8 +362,8 @@ impl Reader {
         };
         let values: Vec<_> = columns.iter().map(text).collect();
         // Picks the rows first, so that only those are converted to text.
-        let rows: Vec<(i64, String, Vec<String>)> = sqlx::query_as(AssertSqlSafe(format!(
-            "SELECT block_number, '0x' || encode(tx_hash, 'hex'), ARRAY[{}]::text[]
+        let rows: Vec<(i64, String, i64, Vec<String>)> = sqlx::query_as(AssertSqlSafe(format!(
+            "SELECT block_number, '0x' || encode(tx_hash, 'hex'), log_index, ARRAY[{}]::text[]
              FROM (
                  SELECT * FROM {} WHERE block_number BETWEEN $1 AND $2
                  ORDER BY {order} LIMIT 10
@@ -353,9 +376,13 @@ impl Reader {
         .bind(self.last)
         .fetch_all(&mut *self.tx)
         .await?;
-        let events = rows
-            .into_iter()
-            .map(|(block, tx, values)| Event { block, tx, values });
+        let events = rows.into_iter();
+        let events = events.map(|(block, tx, log_index, values)| Event {
+            block,
+            tx,
+            log_index,
+            values,
+        });
         Ok(events.collect())
     }
 

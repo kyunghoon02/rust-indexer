@@ -212,7 +212,7 @@ docker compose --profile app up -d --build --scale indexer=3
 
 ![USDC 전송의 블록 구간별 전송량과 이벤트 수, 금액이 큰 전송을 보여 주는 웹 대시보드](docs/dashboard.png)
 
-인덱서가 만든 테이블을 DB에서 찾으므로 이벤트를 바꿔도 화면은 고칠 필요가 없다. 어떤 이벤트든 블록 구간별 개수와 최근 이벤트가 나온다. ERC-20 전송이라면 테이블 이름과 토큰의 소수 자릿수를 `TOKENS`에 적는다. 그러면 전송량, 금액이 큰 전송, 많이 보내고 받은 주소도 나온다.
+인덱서가 만든 테이블을 DB에서 찾으므로 이벤트를 바꿔도 화면은 고칠 필요가 없다. 어떤 이벤트든 블록 구간별 개수와 최근 이벤트가 나온다. ERC-20 전송이라면 테이블 이름과 토큰의 소수 자릿수를 `TOKENS`에 적는다. 그러면 전송량, 금액이 큰 전송, 많이 보내고 받은 주소도 나온다. 행을 펼치면 줄여서 보여 준 주소와 큰 숫자를 전부 볼 수 있다.
 
 ```yaml
 TOKENS: usdc_transfers=6,dai_transfers=18
@@ -220,7 +220,7 @@ TOKENS: usdc_transfers=6,dai_transfers=18
 
 빠짐없이 저장된 블록까지만 집계한다. 조회하는 동안 새 블록이 저장돼도 숫자끼리 어긋나지 않도록, 한 화면의 값은 모두 같은 시점의 데이터에서 읽는다.
 
-블록이 많을수록 조회가 오래 걸려서 결과를 잠시 재사용한다. 1,800블록은 약 20초, 7,200블록은 약 1분 30초, 50,400블록은 약 10분 동안 같은 값이 나온다. 30일 치 USDC 전송에 해당하는 1,296만 행을 만들어 재 보니 7,200블록은 약 2초, 50,400블록은 약 9초 걸렸다.
+블록이 많을수록 조회가 오래 걸려서 결과를 잠시 재사용한다. 6시간(1,800블록)은 약 20초, 24시간(7,200블록)은 약 1분 30초, 7일(50,400블록)은 약 10분 동안 같은 값이 나온다. 30일 치 USDC 전송에 해당하는 1,296만 행을 만들어 재 보니 24시간은 약 2초, 7일은 약 9초 걸렸다.
 
 DB에는 읽기만 할 수 있는 `dashboard` 계정으로 접속한다. 이 계정은 DB를 처음 만들 때 생긴다. 전에 만든 DB를 계속 쓴다면 아래처럼 한 번 직접 만들어야 한다. 저장할 이벤트를 DB를 만들 때와 다르게 적으면 인덱서가 실행되지 않으므로([한계](#한계)), 이벤트 설정은 그때 쓰던 것을 유지한다.
 
@@ -325,7 +325,7 @@ DB가 필요한 테스트와 Anvil에서 실제 reorg를 일으키는 테스트�
 
 ```powershell
 docker compose --profile test up -d --wait
-$env:TEST_DATABASE_URL = "postgres://indexer:indexer@127.0.0.1:5433/indexer"
+$env:TEST_DATABASE_URL = "postgres://indexer:indexer@127.0.0.1:5433/postgres"
 $env:TEST_CLICKHOUSE_URL = "http://indexer:indexer@127.0.0.1:8124/indexer"
 $env:TEST_ANVIL_URL = "http://127.0.0.1:8546"
 cargo test --workspace -- --include-ignored

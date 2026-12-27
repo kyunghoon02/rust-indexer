@@ -14,7 +14,7 @@ use axum::{
 use serde::Deserialize;
 use tracing::error;
 
-pub use events::{Address, Blocks, Bucket, Column, Database, Event, Events, Token};
+pub use events::{Address, Blocks, Bucket, Column, Database, Event, Events, StoredTable, Token};
 
 /// Numbers of blocks to choose from. On Ethereum, they take about 6 hours, a
 /// day and a week.
@@ -36,7 +36,7 @@ pub fn router(database: Database) -> Router {
         .with_state(Arc::new(database))
 }
 
-async fn tables(State(database): State<Arc<Database>>) -> Result<Json<Vec<String>>, Failure> {
+async fn tables(State(database): State<Arc<Database>>) -> Result<Json<Vec<StoredTable>>, Failure> {
     let tables = database.tables().await;
     tables.map(Json).map_err(|error| unavailable(&error))
 }

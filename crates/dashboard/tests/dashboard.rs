@@ -2,7 +2,7 @@
 //!
 //! ```text
 //! docker compose up -d --wait
-//! TEST_DATABASE_URL=postgres://indexer:indexer@127.0.0.1:5433/indexer \
+//! TEST_DATABASE_URL=postgres://indexer:indexer@127.0.0.1:5433/postgres \
 //!     cargo test -p indexer-dashboard -- --include-ignored
 //! ```
 
@@ -13,7 +13,7 @@ use std::{
 
 use futures::future::join_all;
 use indexer_core::{Column, ColumnType, Table};
-use indexer_dashboard::{Address, Blocks, Database, Events, router};
+use indexer_dashboard::{Address, Blocks, Database, Events, StoredTable, router};
 use indexer_postgres::{PostgresSink, PostgresSinkConfig};
 use serde_json::{Value, json};
 use sqlx::{AssertSqlSafe, PgPool, postgres::PgConnectOptions};
@@ -173,6 +173,7 @@ async fn sums_token_transfers() {
     let [one, two, three] = ["01", "02", "03"].map(|byte| format!("0x{}", byte.repeat(20)));
     let amount = "123456789012345678901234567890";
     assert_eq!(largest.tx, "0x0000000000000001");
+    assert_eq!(largest.log_index, 1);
     assert_eq!(largest.values, ["0xcc", &one, &two, amount]);
 
     let address = |address: &str, count, amount: &str| Address {
@@ -212,7 +213,15 @@ async fn shows_any_event_from_the_start_of_the_indexer() {
     .unwrap();
 
     let database = database(&url);
-    assert_eq!(database.tables().await.unwrap(), ["events", "transfers"]);
+    sqlx::query("ANALYZE events").execute(&pool).await.unwrap();
+    let table = |name: &str, rows| StoredTable {
+        name: name.into(),
+        rows,
+    };
+    assert_eq!(
+        database.tables().await.unwrap(),
+        [table("events", Some(1)), table("transfers", None)]
+    );
     assert!(database.events("other", 1_800).await.unwrap().is_none());
 
     let events = load(&database, "events").await;
@@ -285,7 +294,10 @@ async fn is_empty_until_blocks_are_stored() {
     create_tables(&url, 1).await;
     assert_eq!(
         request("/api/tables").await,
-        (200, json!(["events", "transfers"]))
+        (
+            200,
+            json!([{"name": "events", "rows": null}, {"name": "transfers", "rows": null}])
+        )
     );
     let (status, body) = request(events).await;
     assert_eq!((status, &body["blocks"]), (200, &Value::Null));

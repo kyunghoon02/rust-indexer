@@ -35,7 +35,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     env:
-      TEST_DATABASE_URL: postgres://indexer:indexer@127.0.0.1:5433/indexer
+      TEST_DATABASE_URL: postgres://indexer:indexer@127.0.0.1:5433/postgres
       TEST_ANVIL_URL: http://127.0.0.1:8546
       TEST_CLICKHOUSE_URL: http://indexer:indexer@127.0.0.1:8124/indexer
     steps:
