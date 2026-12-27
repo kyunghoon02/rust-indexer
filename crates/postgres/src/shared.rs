@@ -332,6 +332,18 @@ enum Merged {
 impl Coordinator for SharedPostgres {
     type Lease = PostgresLease;
 
+    async fn is_followed(&self) -> Result<bool, SinkError> {
+        // Segments and a lease on the stream itself never exist together.
+        sqlx::query_scalar(
+            "SELECT COALESCE(lease_until > clock_timestamp(), false)
+             FROM _indexer_streams WHERE stream = $1",
+        )
+        .bind(&self.sink.stream)
+        .fetch_one(&self.sink.pool)
+        .await
+        .map_err(backend)
+    }
+
     async fn acquire(&self, backlog: Backlog) -> Result<Option<PostgresLease>, SinkError> {
         let mut tx = self.sink.pool.begin().await.map_err(backend)?;
         // The row lock makes instances decide one after the other.

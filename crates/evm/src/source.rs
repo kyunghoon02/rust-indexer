@@ -1,6 +1,7 @@
 use std::{
     collections::{HashMap, HashSet},
     future::Future,
+    sync::Mutex,
     time::{Duration, Instant},
 };
 
@@ -37,6 +38,8 @@ const OUTAGE_DELAY: Duration = Duration::from_millis(250);
 const LIMIT_RETRIES: u32 = 12;
 /// Rate limits in a row after which a batch is assumed to be too large.
 const LIMITS_PER_BATCH: u32 = 4;
+/// Finality advances every few minutes, and an older block is still final.
+const FINALIZED_MAX_AGE: Duration = Duration::from_secs(60);
 /// Header batches start at this size.
 const FIRST_BATCH: u64 = 20;
 
@@ -96,6 +99,8 @@ pub struct EvmSource {
     topics: HashSet<B256>,
     /// What each event alone adds to a block's bloom filter.
     blooms: Vec<Bloom>,
+    /// The last finalized block and when it was read.
+    finalized: Mutex<Option<(Instant, Option<u64>)>>,
     config: EvmSourceConfig,
 }
 
@@ -146,6 +151,7 @@ impl EvmSource {
             permits: Semaphore::new(config.max_concurrent_requests),
             throttle: Throttle::new(),
             batch: AdaptiveSize::new(FIRST_BATCH, config.max_header_batch),
+            finalized: Mutex::default(),
             config,
         })
     }
@@ -224,6 +230,20 @@ impl EvmSource {
             .call(|| async { self.provider.get_block_by_number(block).await })
             .await?;
         Ok(block.map(|block| block.header))
+    }
+
+    /// The finalized block, or one that was finalized a moment ago.
+    async fn finalized(&self) -> Result<Option<u64>, SourceError> {
+        let known = *self.finalized.lock().unwrap();
+        if let Some((read, number)) = known
+            && read.elapsed() < FINALIZED_MAX_AGE
+        {
+            return Ok(number);
+        }
+        let header = self.find_header(BlockNumberOrTag::Finalized).await?;
+        let number = header.map(|header| header.number);
+        *self.finalized.lock().unwrap() = Some((Instant::now(), number));
+        Ok(number)
     }
 
     async fn header(&self, block: BlockNumberOrTag) -> Result<Header, SourceError> {
@@ -501,27 +521,32 @@ impl Source for EvmSource {
     type Item = Log;
 
     async fn heads(&self) -> Result<Heads, SourceError> {
-        let finalized = async {
-            let header = self.find_header(BlockNumberOrTag::Finalized).await?;
-            Ok(header.map(|header| header.number))
-        };
-        let (head, finalized) = match self.config.finality {
-            Finality::Finalized => {
-                let number = self.header(BlockNumberOrTag::Finalized).await?.number;
-                (number, Some(number))
-            }
-            Finality::Safe => {
-                let (safe, finalized) =
-                    tokio::try_join!(self.header(BlockNumberOrTag::Safe), finalized)?;
-                (safe.number, finalized)
-            }
+        let tag = match self.config.finality {
+            Finality::Finalized => BlockNumberOrTag::Finalized,
+            Finality::Safe => BlockNumberOrTag::Safe,
+            Finality::Confirmations(0) => BlockNumberOrTag::Latest,
             Finality::Confirmations(depth) => {
                 let latest = self.call(|| async { self.provider.get_block_number().await });
-                let (latest, finalized) = tokio::try_join!(latest, finalized)?;
-                (latest.saturating_sub(depth), finalized)
+                let (latest, finalized) = tokio::try_join!(latest, self.finalized())?;
+                return Ok(Heads {
+                    head: latest.saturating_sub(depth),
+                    hash: None,
+                    finalized,
+                });
             }
         };
-        Ok(Heads { head, finalized })
+        let (header, finalized) = if tag == BlockNumberOrTag::Finalized {
+            let header = self.header(tag).await?;
+            let number = header.number;
+            (header, Some(number))
+        } else {
+            tokio::try_join!(self.header(tag), self.finalized())?
+        };
+        Ok(Heads {
+            head: header.number,
+            hash: Some(BlockHash(header.hash.0)),
+            finalized,
+        })
     }
 
     async fn block_hash(&self, number: u64) -> Result<BlockHash, SourceError> {
@@ -828,6 +853,10 @@ mod tests {
             state.methods.iter().filter(|call| *call == method).count()
         }
 
+        fn requests(&self) -> usize {
+            self.0.lock().unwrap().methods.len()
+        }
+
         fn source(&self, finality: Finality, verification: Verification) -> EvmSource {
             self.source_of(&[(CONTRACT, TOPIC)], finality, verification)
         }
@@ -868,6 +897,7 @@ mod tests {
                     let number = match params[0].as_str().unwrap() {
                         "finalized" => 12,
                         "safe" => 15,
+                        "latest" => 20,
                         _ => number(&params[0]),
                     };
                     json!(state.blocks.get(&number).map(|(block, _)| block))
@@ -1245,19 +1275,25 @@ mod tests {
 
     #[tokio::test]
     async fn heads_follow_finality() {
-        for (finality, head) in [
-            (Finality::Finalized, 12),
-            (Finality::Safe, 15),
-            (Finality::Confirmations(0), 20),
-            (Finality::Confirmations(3), 17),
-            (Finality::Confirmations(99), 0),
+        for (finality, head, has_hash) in [
+            (Finality::Finalized, 12, true),
+            (Finality::Safe, 15, true),
+            (Finality::Confirmations(0), 20, true),
+            (Finality::Confirmations(3), 17, false),
+            (Finality::Confirmations(99), 0, false),
         ] {
-            let source = Node::new().source(finality, Verification::None);
+            let node = Node::new();
+            let source = node.source(finality, Verification::None);
             let expected = Heads {
                 head,
+                hash: has_hash.then(|| BlockHash(hash(head).0)),
                 finalized: Some(12),
             };
             assert_eq!(source.heads().await.unwrap(), expected);
+            // From then on, one request is enough.
+            let before = node.requests();
+            assert_eq!(source.heads().await.unwrap(), expected);
+            assert_eq!(node.requests() - before, 1, "{finality:?}");
         }
     }
 

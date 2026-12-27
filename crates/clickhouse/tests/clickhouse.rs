@@ -278,6 +278,7 @@ impl Source for FinalChain {
     async fn heads(&self) -> Result<Heads, SourceError> {
         Ok(Heads {
             head: self.head,
+            hash: None,
             finalized: Some(self.head),
         })
     }
