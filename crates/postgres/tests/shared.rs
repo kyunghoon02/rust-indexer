@@ -135,6 +135,7 @@ impl Source for FakeSource {
         let chain = self.0.lock().unwrap();
         Ok(Heads {
             head: chain.head(),
+            hash: Some(chain.block(chain.head()).hash),
             finalized: Some(chain.finalized),
         })
     }
@@ -395,14 +396,17 @@ async fn segments_can_finish_in_any_order_but_must_link() {
         .unwrap();
 
     // Too few blocks for a segment, so one instance continues.
+    assert!(!pool.is_followed().await.unwrap());
     let leader = pool.acquire(backlog(45)).await.unwrap().unwrap();
     assert_eq!(leader.task(), Task::Follow { until: None });
+    assert!(pool.is_followed().await.unwrap());
     assert_eq!(stored(&stream).await, (chain.rows(39), 0));
 
     // One that does not share has to wait until that is over.
     let single = alone(&stream).await;
     assert!(matches!(single.load().await, Err(SinkError::Invalid(_))));
     leader.release().await.unwrap();
+    assert!(!pool.is_followed().await.unwrap());
     assert_eq!(single.load().await.unwrap().cursor, Some(chain.block(39)));
     let next = chain.commit(Some(39), BlockRange { from: 40, to: 42 });
     single.commit(next).await.unwrap();

@@ -141,6 +141,16 @@ where
             ..
         } = self.config;
         loop {
+            // Asked first, so that waiting instances send no requests to the
+            // source.
+            if self.sink.is_followed().await? {
+                report_task(None);
+                self.pause(shutdown).await;
+                if shutdown.is_cancelled() {
+                    return Ok(Outcome::Stopped);
+                }
+                continue;
+            }
             let Some(heads) = self.heads(shutdown).await? else {
                 return Ok(Outcome::Stopped);
             };
@@ -348,6 +358,15 @@ where
         // A lagging node, or a reorg to a shorter chain that is still growing.
         if heads.head < cursor.number {
             return Ok(Tip::Unknown);
+        }
+        if heads.head == cursor.number
+            && let Some(hash) = heads.hash
+        {
+            return Ok(if hash == cursor.hash {
+                Tip::Canonical
+            } else {
+                Tip::Replaced
+            });
         }
         tokio::select! {
             biased;

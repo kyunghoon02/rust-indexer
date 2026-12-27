@@ -61,6 +61,10 @@ pub trait Sink: Send + Sync {
 pub trait Coordinator: Send + Sync {
     type Lease: Lease;
 
+    /// Whether another instance follows the chain. There is nothing to acquire
+    /// until it stops.
+    async fn is_followed(&self) -> Result<bool, SinkError>;
+
     /// Returns `None` if other instances are busy with all there is to do.
     async fn acquire(&self, backlog: Backlog) -> Result<Option<Self::Lease>, SinkError>;
 }

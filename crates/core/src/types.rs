@@ -41,6 +41,9 @@ impl fmt::Display for BlockRange {
 pub struct Heads {
     /// Highest block to index.
     pub head: u64,
+    /// Hash of `head`, if the source learned it on the way. This saves asking
+    /// for it again to notice that the block was replaced.
+    pub hash: Option<BlockHash>,
     /// Highest block that can no longer be reorganized, if the chain has one.
     pub finalized: Option<u64>,
 }

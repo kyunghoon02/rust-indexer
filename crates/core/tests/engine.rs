@@ -142,6 +142,11 @@ impl Source for FakeSource {
         let chain = self.chain.lock().unwrap();
         Ok(Heads {
             head: chain.head(),
+            // Not every source knows it.
+            hash: chain
+                .head()
+                .is_multiple_of(2)
+                .then(|| chain.block(chain.head()).hash),
             finalized: Some(chain.finalized),
         })
     }
