@@ -11,7 +11,7 @@ workspace = true
 [dependencies]
 alloy.workspace = true
 anyhow.workspace = true
-axum = { version = "0.8", default-features = false, features = ["http1", "tokio"] }
+axum.workspace = true
 clap = { workspace = true, features = ["env"] }
 indexer-core.workspace = true
 indexer-evm.workspace = true

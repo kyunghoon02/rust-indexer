@@ -1,0 +1,67 @@
+<!doctype html>
+<html lang="ko">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>rust-indexer</title>
+  <link rel="icon" href="data:,">
+  <link rel="stylesheet" href="style.css">
+  <script type="module" src="app.js"></script>
+</head>
+<body>
+  <header>
+    <h1>저장된 이벤트</h1>
+    <nav id="tables" aria-label="테이블"></nav>
+    <nav id="ranges" aria-label="최근 블록 수"></nav>
+  </header>
+
+  <p id="status" role="status">불러오는 중</p>
+
+  <main hidden>
+    <dl class="totals">
+      <div><dt>이벤트 수</dt><dd id="count"></dd></div>
+      <div class="token"><dt>전송량</dt><dd id="amount"></dd></div>
+      <div><dt>첫 블록</dt><dd id="first"></dd></div>
+      <div><dt>마지막 블록</dt><dd id="last"></dd></div>
+    </dl>
+
+    <div class="columns">
+      <section class="token">
+        <h2>블록 구간별 전송량</h2>
+        <p class="muted bucket-size"></p>
+        <div id="amounts" class="chart"></div>
+      </section>
+      <section>
+        <h2>블록 구간별 이벤트 수</h2>
+        <p class="muted bucket-size"></p>
+        <div id="counts" class="chart"></div>
+      </section>
+    </div>
+    <details>
+      <summary>구간별 값을 표로 보기</summary>
+      <div class="scroll"><table id="buckets"></table></div>
+    </details>
+
+    <section class="token">
+      <h2>금액이 큰 전송</h2>
+      <div class="scroll"><table id="largest"></table></div>
+    </section>
+
+    <div class="columns token">
+      <section>
+        <h2>많이 보낸 주소</h2>
+        <div class="scroll"><table id="senders"></table></div>
+      </section>
+      <section>
+        <h2>많이 받은 주소</h2>
+        <div class="scroll"><table id="receivers"></table></div>
+      </section>
+    </div>
+
+    <section>
+      <h2>최근 이벤트</h2>
+      <div class="scroll"><table id="latest"></table></div>
+    </section>
+  </main>
+</body>
+</html>
