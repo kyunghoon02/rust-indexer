@@ -27,13 +27,13 @@ source:
 
 processor:
   type: evm_events
-  # Each event gets a table of its own, which is created automatically.
-  # Every parameter becomes a column. Its name can be chosen freely, but the
-  # types and `indexed` must be as in the contract.
+  # Transfers of well-known tokens, each in a table like usdc_transfers. An
+  # unknown symbol is an error, which lists the known ones.
+  tokens: [USDC]
+  # Any other event. Each gets a table of its own, which is created
+  # automatically. Every parameter becomes a column. Its name can be chosen
+  # freely, but the types and `indexed` must be as in the contract.
   events:
-    - table: usdc_transfers
-      contract: "0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48"
-      event: Transfer(address indexed from_address, address indexed to_address, uint256 amount)
     # Several contracts can share a table.
     - table: approvals
       contract:

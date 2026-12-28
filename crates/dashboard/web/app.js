@@ -481,24 +481,31 @@ function search() {
 }
 byId("filter").oninput = search;
 
-/** Readable names by table. If several are the same, the others get a number. */
-function titles(names) {
-  const tables = Map.groupBy(names, readable);
-  return new Map([...tables].flatMap(([words, names]) =>
-    names.map((name, i) => [name, i ? `${words} (${i + 1})` : words])));
+/**
+ * What each table is called: the symbol of its token, or its name in words. If
+ * several are the same, the others get a number.
+ */
+function titles(tables) {
+  const byTitle = Map.groupBy(tables, ({ name, token }) => token?.symbol ?? readable(name));
+  return new Map([...byTitle].flatMap(([title, tables]) =>
+    tables.map(({ name }, i) => [name, i ? `${title} (${i + 1})` : title])));
 }
 
 function showTables(tables) {
-  const rows = new Map(tables.map(({ name, rows }) => [name, rows]));
-  const title = titles([...rows.keys()]);
-  choices("tables", "table", [...rows.keys()], table, (name) => {
-    const estimate = element("span", "rows", rows.get(name) ? `약 ${compact.format(rows.get(name))}` : "");
+  const title = titles(tables);
+  const byTable = new Map(tables.map((table) => [table.name, table]));
+  const names = [...byTable.keys()].sort((a, b) => byName(title.get(a), title.get(b)));
+  /** The symbol alone does not tell everyone which token it is. */
+  const called = (name) => [title.get(name), element("small", "", byTable.get(name).token?.name ?? "")];
+  choices("tables", "table", names, table, (name) => {
+    const { rows } = byTable.get(name);
+    const estimate = element("span", "rows", rows ? `약 ${compact.format(rows)}` : "");
     estimate.title = "PostgreSQL이 추정한 행 수";
-    return [element("span", "", title.get(name)), estimate];
+    return [element("span", "", ...called(name)), estimate];
   });
   byId("filter").hidden = tables.length <= MANY_TABLES;
   search();
-  byId("title").textContent = title.get(table) ?? "저장된 이벤트";
+  byId("title").replaceChildren(...(table ? called(table) : ["저장된 이벤트"]));
   document.title = table ? `${title.get(table)} - rust-indexer` : "rust-indexer";
 }
 
@@ -513,9 +520,10 @@ function forget() {
 
 async function refresh() {
   const answer = await get("api/tables");
-  const tables = JSON.parse(answer).sort((a, b) => byName(a.name, b.name));
+  const tables = JSON.parse(answer);
   if (!tables.some(({ name }) => name === table)) {
-    table = tables[0]?.name;
+    // The one with the most events.
+    table = tables.sort((a, b) => b.rows - a.rows)[0]?.name;
     forget();
   }
   if (answer !== listed) {

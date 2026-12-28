@@ -138,6 +138,14 @@ impl Failure {
         )
     }
 
+    /// Whether a log request for fewer contracts could work. Every refusal
+    /// counts here as well, and some come with the code for rate limits.
+    pub fn may_be_too_many_contracts(&self) -> bool {
+        let is_about_them = matches!(self, Self::Rpc(RpcError::ErrorResp(payload))
+            if payload.message.to_lowercase().contains("addresses"));
+        is_about_them || !(self.is_rate_limit() || self.is_outage())
+    }
+
     /// Whether a log request for fewer blocks could work. Providers word their
     /// limits in many ways, so every refusal counts unless it is clearly about
     /// something else. If that is wrong, a few more requests bring it down to
@@ -202,6 +210,11 @@ mod tests {
         ] {
             assert!(payload(code, message).may_be_too_large(), "{message}");
         }
+        // Neither does this one say that it is about the contracts.
+        for code in [-32005, -32602] {
+            let failure = payload(code, "A maximum of 10 addresses is allowed.");
+            assert!(failure.may_be_too_many_contracts(), "{code}");
+        }
         for message in [
             "Rate limit exceeded. To obtain higher limits, please request a personal token",
             "Rate limit exceeded on Nodies public endpoints. For higher limits, create a free account",
@@ -211,6 +224,7 @@ mod tests {
                 failure.is_transient() && !failure.may_be_too_large(),
                 "{message}"
             );
+            assert!(!failure.may_be_too_many_contracts(), "{message}");
             assert!(!failure.is_outage(), "{message}");
         }
         for (code, message) in [
