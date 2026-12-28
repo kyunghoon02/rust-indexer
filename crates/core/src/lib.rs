@@ -26,6 +26,6 @@ pub use tables::{POSITION, check_tables, group_by_table};
 pub use tokio_util::sync::CancellationToken;
 pub use traits::{Coordinator, Lease, Processor, Sink, Source};
 pub use types::{
-    Backlog, BlockHash, BlockRange, BlockRef, Chunk, Column, ColumnType, Commit, Heads, Progress,
-    Record, Rollback, Table, Task, Value,
+    Backlog, BlockHash, BlockRange, BlockRef, Chunk, Column, ColumnType, Commit, Contract,
+    Description, Heads, Progress, Record, Rollback, Table, Task, Value,
 };

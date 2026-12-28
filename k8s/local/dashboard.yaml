@@ -40,8 +40,6 @@ spec:
                   key: DATABASE_URL
             - name: LISTEN
               value: 0.0.0.0:8080
-            - name: TOKENS
-              value: usdc_transfers=6
           ports:
             - name: http
               containerPort: 8080

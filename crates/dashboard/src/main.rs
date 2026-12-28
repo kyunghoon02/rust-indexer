@@ -1,6 +1,6 @@
 use std::{io::IsTerminal, net::SocketAddr};
 
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result};
 use clap::Parser;
 use indexer_dashboard::{Database, router};
 use sqlx::postgres::PgConnectOptions;
@@ -17,18 +17,6 @@ struct Cli {
     database_url: PgConnectOptions,
     #[arg(long, env, default_value = "127.0.0.1:8080")]
     listen: SocketAddr,
-    /// Tables with ERC-20 transfers and the decimals of the token, such as
-    /// usdc_transfers=6,dai_transfers=18. The page also shows their amounts
-    #[arg(long, env, value_delimiter = ',', value_parser = token)]
-    tokens: Vec<(String, u32)>,
-}
-
-fn token(value: &str) -> Result<(String, u32)> {
-    let (table, decimals) = value.split_once('=').context("expected table=decimals")?;
-    let decimals = decimals.parse()?;
-    // Browsers cannot format more.
-    ensure!(decimals <= 100, "at most 100 decimals are supported");
-    Ok((table.into(), decimals))
 }
 
 #[tokio::main]
@@ -42,7 +30,7 @@ async fn main() -> Result<()> {
         .init();
 
     let cli = Cli::parse();
-    let database = Database::new(cli.database_url, cli.tokens.into_iter().collect());
+    let database = Database::new(cli.database_url);
     let listener = TcpListener::bind(cli.listen)
         .await
         .with_context(|| format!("could not listen on {}", cli.listen))?;

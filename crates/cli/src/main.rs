@@ -1,18 +1,23 @@
 mod config;
 mod metrics;
 
-use std::{io::IsTerminal, path::PathBuf};
+use std::{io::IsTerminal, path::PathBuf, time::Duration};
 
+use alloy::primitives::Address;
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
+use futures::future::try_join_all;
 use indexer_clickhouse::{ClickhouseSink, ClickhouseSinkConfig};
-use indexer_core::{CancellationToken, Engine, Outcome, Processor};
+use indexer_core::{CancellationToken, Contract, Engine, Outcome, Processor, SinkError};
 use indexer_evm::{EventConfig, EvmEvents, EvmSource, EvmSourceConfig};
 use indexer_postgres::{PostgresSink, PostgresSinkConfig, SharedPostgres};
-use tracing::info;
+use tracing::{info, warn};
 use tracing_subscriber::EnvFilter;
 
 use crate::config::{Config, ProcessorConfig, SinkConfig, SourceConfig};
+
+/// Limits how long the names of the contracts can delay the start.
+const DESCRIBE_TIMEOUT: Duration = Duration::from_secs(15);
 
 #[derive(Parser)]
 #[command(version, about = "Blockchain indexing engine")]
@@ -96,6 +101,14 @@ async fn run(config: Config) -> Result<()> {
             let sink = PostgresSink::connect(sink_config, tables)
                 .await
                 .context("could not open the sink")?;
+            let contracts = processor.contracts();
+            tokio::select! {
+                () = shutdown.cancelled() => return Ok(()),
+                () = tokio::time::sleep(DESCRIBE_TIMEOUT) => warn!("describing the contracts took too long"),
+                result = describe_contracts(&source, &sink, &contracts) => {
+                    result.context("could not store the contracts")?;
+                }
+            }
             match config.cluster {
                 Some(cluster) => {
                     let sink = SharedPostgres::new(sink, cluster.into())
@@ -126,6 +139,23 @@ async fn run(config: Config) -> Result<()> {
         Outcome::Completed => info!("reached end_block"),
         Outcome::Stopped => info!("stopped; run again to resume"),
     }
+    Ok(())
+}
+
+/// Stores what the contracts say about themselves, such as the decimals of a
+/// token. The events do not depend on it: what is missing now is asked for again
+/// at the next start.
+async fn describe_contracts(
+    source: &EvmSource,
+    sink: &PostgresSink,
+    contracts: &[Contract],
+) -> Result<(), SinkError> {
+    let unknown = sink.register_contracts(contracts).await?;
+    let describe = unknown.iter().map(|address| async {
+        let description = source.describe(Address::from_slice(address)).await;
+        sink.describe_contract(address, &description).await
+    });
+    try_join_all(describe).await?;
     Ok(())
 }
 

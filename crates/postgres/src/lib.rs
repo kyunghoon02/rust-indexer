@@ -10,8 +10,8 @@ use std::{fmt::Write, sync::Arc};
 
 use async_trait::async_trait;
 use indexer_core::{
-    BlockHash, BlockRef, ColumnType, Commit, POSITION, Progress, Record, Rollback, Sink, SinkError,
-    Table, Value, check_tables, group_by_table,
+    BlockHash, BlockRef, ColumnType, Commit, Contract, Description, POSITION, Progress, Record,
+    Rollback, Sink, SinkError, Table, Value, check_tables, group_by_table,
 };
 use sqlx::{AssertSqlSafe, PgPool, Postgres, Transaction, postgres::PgPoolOptions};
 
@@ -139,6 +139,27 @@ impl PostgresSink {
         .execute(&mut *tx)
         .await
         .map_err(backend)?;
+        sqlx::query(
+            "ALTER TABLE _indexer_tables
+                 ADD COLUMN IF NOT EXISTS is_token_transfer boolean NOT NULL DEFAULT false",
+        )
+        .execute(&mut *tx)
+        .await
+        .map_err(backend)?;
+        // What is not known is null.
+        sqlx::query(
+            "CREATE TABLE IF NOT EXISTS _indexer_contracts (
+                table_name text  NOT NULL REFERENCES _indexer_tables ON DELETE CASCADE,
+                address    bytea NOT NULL,
+                name       text,
+                symbol     text,
+                decimals   smallint CHECK (decimals BETWEEN 0 AND 255),
+                PRIMARY KEY (table_name, address)
+            )",
+        )
+        .execute(&mut *tx)
+        .await
+        .map_err(backend)?;
         // Version 0.1 allowed one table per stream and kept its name there.
         sqlx::raw_sql(
             "DO $$ BEGIN
@@ -245,6 +266,80 @@ impl PostgresSink {
             .execute(&mut **tx)
             .await
             .map_err(backend)?;
+        Ok(())
+    }
+
+    /// Stores which contracts each table holds events of. Returns the addresses
+    /// of those that are not fully described yet.
+    pub async fn register_contracts(
+        &self,
+        contracts: &[Contract],
+    ) -> Result<Vec<Vec<u8>>, SinkError> {
+        let (tables, addresses): (Vec<_>, Vec<_>) = contracts
+            .iter()
+            .map(|contract| (&*contract.table, &*contract.address))
+            .unzip();
+        let transfers: Vec<_> = contracts.iter().map(|c| c.is_token_transfer).collect();
+        // All at once: a reader must not take the first of several tokens for
+        // the only one.
+        let mut tx = self.pool.begin().await.map_err(backend)?;
+        sqlx::query(
+            "INSERT INTO _indexer_contracts (table_name, address)
+             SELECT * FROM UNNEST($1::text[], $2::bytea[])
+             ORDER BY 1, 2
+             ON CONFLICT DO NOTHING",
+        )
+        .bind(&tables)
+        .bind(&addresses)
+        .execute(&mut *tx)
+        .await
+        .map_err(backend)?;
+        sqlx::query(
+            "UPDATE _indexer_tables SET is_token_transfer = true
+             FROM UNNEST($1::text[], $2::boolean[]) AS contracts (name, is_transfer)
+             WHERE table_name = name AND is_transfer AND NOT is_token_transfer",
+        )
+        .bind(&tables)
+        .bind(&transfers)
+        .execute(&mut *tx)
+        .await
+        .map_err(backend)?;
+        let unknown = sqlx::query_scalar(
+            "SELECT DISTINCT address
+             FROM _indexer_contracts JOIN _indexer_tables USING (table_name)
+             WHERE stream = $1 AND (name IS NULL OR symbol IS NULL OR decimals IS NULL)",
+        )
+        .bind(&self.stream)
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(backend)?;
+        tx.commit().await.map_err(backend)?;
+        Ok(unknown)
+    }
+
+    /// Adds what is known about a contract now. Never forgets what was known.
+    pub async fn describe_contract(
+        &self,
+        address: &[u8],
+        description: &Description,
+    ) -> Result<(), SinkError> {
+        sqlx::query(
+            "UPDATE _indexer_contracts AS contract
+             SET name = COALESCE(contract.name, $3),
+                 symbol = COALESCE(contract.symbol, $4),
+                 decimals = COALESCE(contract.decimals, $5)
+             FROM _indexer_tables AS stored
+             WHERE stored.table_name = contract.table_name
+               AND stream = $1 AND address = $2",
+        )
+        .bind(&self.stream)
+        .bind(address)
+        .bind(&description.name)
+        .bind(&description.symbol)
+        .bind(description.decimals.map(i16::from))
+        .execute(&self.pool)
+        .await
+        .map_err(backend)?;
         Ok(())
     }
 

@@ -3920,6 +3920,7 @@ dependencies = [
  "alloy",
  "anyhow",
  "clap",
+ "futures",
  "indexer-clickhouse",
  "indexer-core",
  "indexer-evm",

@@ -81,7 +81,7 @@ pub struct EvmSourceConfig {
 
 /// Reads the logs of some events.
 pub struct EvmSource {
-    endpoints: Endpoints,
+    pub(crate) endpoints: Endpoints,
     events: HashSet<EventFilter>,
     contracts: HashSet<Address>,
     topics: HashSet<B256>,
@@ -591,6 +591,7 @@ mod tests {
         },
         transports::{TransportError, TransportErrorKind, TransportFut},
     };
+    use indexer_core::Description;
     use serde_json::{Value, json};
     use tower::Service;
 
@@ -626,6 +627,8 @@ mod tests {
         finalized: Option<u64>,
         /// Refuses all requests because of a wrong API key.
         denied: bool,
+        /// What `CONTRACT` returns for a function, or why it does not.
+        contract: fn(&str) -> Result<&'static str, &'static str>,
     }
 
     fn hash(number: u64) -> B256 {
@@ -699,6 +702,7 @@ mod tests {
                 chain: "0x1",
                 finalized: Some(12),
                 denied: false,
+                contract: |_| Err("execution reverted"),
             })))
         }
 
@@ -813,6 +817,12 @@ mod tests {
                     }
                     json!(receipts)
                 }
+                "eth_call" => {
+                    assert_eq!(params[0]["to"], json!(CONTRACT));
+                    assert_eq!(params[0]["input"], params[0]["data"]);
+                    assert_eq!(params[1], "latest");
+                    json!((state.contract)(params[0]["input"].as_str().unwrap())?)
+                }
                 _ => panic!("unexpected {method}"),
             })
         }
@@ -896,6 +906,33 @@ mod tests {
             assert_eq!(chunk.last.hash, BlockHash(hash(12).0));
             assert_eq!(positions(&chunk), COMPLETE, "{mode:?}");
         }
+    }
+
+    #[tokio::test]
+    async fn contracts_describe_themselves_as_far_as_they_can() {
+        const SIX: &str = "0x0000000000000000000000000000000000000000000000000000000000000006";
+        let node = Node::new();
+        let source = node.source(Finality::Finalized, Verification::None);
+        assert_eq!(source.describe(CONTRACT).await, Description::default());
+        assert_eq!(
+            node.calls("eth_call"),
+            3,
+            "asked again after a clear answer"
+        );
+
+        node.edit(|state| {
+            state.contract = |function| match function {
+                "0x95d89b41" => Ok("0x"),
+                "0x313ce567" => Ok(SIX),
+                _ => Err("method handler crashed"),
+            };
+            state.limited = 2;
+        });
+        let expected = Description {
+            decimals: Some(6),
+            ..Description::default()
+        };
+        assert_eq!(source.describe(CONTRACT).await, expected);
     }
 
     #[tokio::test]
