@@ -87,6 +87,23 @@ pub struct Table {
     pub columns: Vec<Column>,
 }
 
+/// A contract whose events a table holds.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Contract {
+    pub table: String,
+    pub address: Vec<u8>,
+    /// Whether the events are transfers of an ERC-20 token.
+    pub is_token_transfer: bool,
+}
+
+/// What a contract says about itself, as far as that is known.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Description {
+    pub name: Option<String>,
+    pub symbol: Option<String>,
+    pub decimals: Option<u8>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Value {
     Bool(bool),

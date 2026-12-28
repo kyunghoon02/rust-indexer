@@ -442,3 +442,79 @@ async fn databases_of_version_0_1_are_upgraded() {
     ];
     assert_eq!(owners, expected);
 }
+
+#[tokio::test]
+#[ignore = "needs TEST_DATABASE_URL"]
+async fn contracts_are_described_step_by_step() {
+    let (config, other) = (config("contracts"), config("contracts_other"));
+    let sink = connect(&config).await.unwrap();
+    let address = |byte: u8| vec![byte; 20];
+    let contracts = |config: &PostgresSinkConfig| {
+        let contract = |table: &str, byte, is_token_transfer| Contract {
+            table: table.into(),
+            address: address(byte),
+            is_token_transfer,
+        };
+        let second = format!("{}_b", config.stream);
+        [
+            contract(&config.stream, 1, true),
+            contract(&config.stream, 2, true),
+            contract(&second, 1, false),
+        ]
+    };
+    let other_sink = connect(&other).await.unwrap();
+    other_sink
+        .register_contracts(&contracts(&other))
+        .await
+        .unwrap();
+
+    let mut unknown = sink.register_contracts(&contracts(&config)).await.unwrap();
+    unknown.sort();
+    assert_eq!(unknown, [address(1), address(2)]);
+
+    // The first attempt only finds out some of it, and a later one the rest.
+    let partial = Description {
+        symbol: Some("USDC".into()),
+        ..Description::default()
+    };
+    sink.describe_contract(&address(1), &partial).await.unwrap();
+    let rest = Description {
+        name: Some("USD Coin".into()),
+        symbol: None,
+        decimals: Some(255),
+    };
+    sink.describe_contract(&address(1), &rest).await.unwrap();
+
+    // As after a restart.
+    let sink = connect(&config).await.unwrap();
+    let unknown = sink.register_contracts(&contracts(&config)).await.unwrap();
+    assert_eq!(unknown, [address(2)]);
+
+    let pool = PgPool::connect(&url()).await.unwrap();
+    type Row = (bool, Vec<u8>, Option<String>, Option<String>, Option<i16>);
+    let rows = async |stream: &str| -> Vec<Row> {
+        sqlx::query_as(
+            "SELECT is_token_transfer, address, name, symbol, decimals
+             FROM _indexer_contracts JOIN _indexer_tables USING (table_name)
+             WHERE stream = $1 ORDER BY table_name, address",
+        )
+        .bind(stream)
+        .fetch_all(&pool)
+        .await
+        .unwrap()
+    };
+    let known = |is_transfer| {
+        let (name, symbol) = (Some("USD Coin".into()), Some("USDC".into()));
+        (is_transfer, address(1), name, symbol, Some(255))
+    };
+    let nothing = |is_transfer, byte| (is_transfer, address(byte), None, None, None);
+    assert_eq!(
+        rows(&config.stream).await,
+        [known(true), nothing(true, 2), known(false)]
+    );
+    // The same address can be another contract on another chain.
+    assert_eq!(
+        rows(&other.stream).await,
+        [nothing(true, 1), nothing(true, 2), nothing(false, 1)]
+    );
+}

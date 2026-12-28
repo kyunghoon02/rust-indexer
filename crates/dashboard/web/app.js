@@ -444,7 +444,12 @@ function show(events) {
     return;
   }
   const total = units(token.amount, token.decimals);
-  chart("main-chart", "main-figure", { label: "전송량", total, buckets, value: amount, write: sizes, isCurve: true });
+  const write = (number) => {
+    const [large, small] = sizes(number);
+    if (token.symbol) large.append(element("span", "unit", token.symbol));
+    return [large, small];
+  };
+  chart("main-chart", "main-figure", { label: "전송량", total, buckets, value: amount, write, isCurve: true });
   chart("count-chart", "count-figure", { ...counts, label: "전체" });
   showTransfers(events);
   showAddresses("senders", token.senders, "발행", events);

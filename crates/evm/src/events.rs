@@ -7,7 +7,8 @@ use alloy::{
     rpc::types::Log,
 };
 use indexer_core::{
-    BlockHash, BlockRef, Column, ColumnType, ProcessError, Processor, Record, Table, Value,
+    BlockHash, BlockRef, Column, ColumnType, Contract, ProcessError, Processor, Record, Table,
+    Value,
 };
 use tracing::info;
 
@@ -112,6 +113,16 @@ impl EvmEvents {
             .collect()
     }
 
+    /// The contracts of each table.
+    pub fn contracts(&self) -> Vec<Contract> {
+        let contracts = self.lookup.iter().map(|((address, _), &index)| Contract {
+            table: self.tables[index].name.clone(),
+            address: address.to_vec(),
+            is_token_transfer: is_token_transfer(&self.events[index].event),
+        });
+        contracts.collect()
+    }
+
     /// Everything that decides the stored rows, independent of the order in
     /// which the events were given.
     pub fn fingerprint(&self) -> String {
@@ -135,6 +146,13 @@ impl EvmEvents {
         events.sort_unstable();
         events.join("; ")
     }
+}
+
+/// Whether this is the transfer of an ERC-20 token. That of an NFT has the same
+/// types, but its last parameter is the indexed number of the token.
+fn is_token_transfer(event: &Event) -> bool {
+    let indexed: Vec<_> = event.inputs.iter().map(|input| input.indexed).collect();
+    event.signature() == "Transfer(address,address,uint256)" && indexed == [true, true, false]
 }
 
 impl Processor<Log> for EvmEvents {
@@ -367,6 +385,19 @@ mod tests {
 
     fn word(value: i64) -> [u8; 32] {
         I256::try_from(value).unwrap().to_be_bytes()
+    }
+
+    #[test]
+    fn transfers_of_tokens_differ_from_those_of_nfts() {
+        let transfer = |event: &str| events(event).unwrap().contracts()[0].is_token_transfer;
+        assert!(transfer(TRANSFER));
+        for event in [
+            "Transfer(address indexed a, address indexed b, uint256 indexed id)",
+            "Approval(address indexed a, address indexed b, uint256 amount)",
+            "Transfer(address indexed a, address indexed b, uint128 amount)",
+        ] {
+            assert!(!transfer(event), "{event}");
+        }
     }
 
     #[test]

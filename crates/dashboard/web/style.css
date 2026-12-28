@@ -59,6 +59,8 @@ main { display: grid; gap: 16px; }
 .summary { display: flex; flex-wrap: wrap; gap: 16px 40px; justify-content: space-between; }
 .figure p { color: var(--muted); font-size: 13px; line-height: 20px; }
 .figure strong { display: block; font-size: clamp(32px, 10vw, 44px); line-height: 52px; font-weight: 700; letter-spacing: -0.03em; white-space: nowrap; }
+/* A contract can return any text as its symbol. */
+.unit { display: inline-block; max-width: 7em; margin-inline-start: 8px; overflow: hidden; text-overflow: ellipsis; vertical-align: bottom; color: var(--muted); font-size: 20px; font-weight: 600; letter-spacing: 0; }
 .figure small { display: block; min-height: 20px; color: var(--muted); font-size: 13px; line-height: 20px; }
 .figure.small strong { font-size: 26px; line-height: 32px; }
 .strip { display: flex; flex-wrap: wrap; gap: 12px 32px; }

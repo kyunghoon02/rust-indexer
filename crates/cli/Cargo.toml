@@ -12,6 +12,7 @@ workspace = true
 alloy.workspace = true
 anyhow.workspace = true
 clap.workspace = true
+futures.workspace = true
 indexer-clickhouse.workspace = true
 indexer-core.workspace = true
 indexer-evm.workspace = true

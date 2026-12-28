@@ -67,7 +67,6 @@ services:
     environment:
       DATABASE_URL: postgres://dashboard:dashboard@postgres:5432/indexer
       LISTEN: 0.0.0.0:8080
-      TOKENS: usdc_transfers=6
     ports:
       - "127.0.0.1:8080:8080"
     depends_on:

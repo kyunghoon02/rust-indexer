@@ -1,5 +1,6 @@
 //! Ethereum-compatible JSON-RPC source and event decoding.
 
+mod contracts;
 mod endpoints;
 mod events;
 mod failure;

@@ -17,6 +17,8 @@ use tokio::time::Instant;
 const BUCKETS: i64 = 24;
 /// For a whole request, including the time it waits for another one.
 const TIMEOUT: Duration = Duration::from_secs(30);
+/// Browsers cannot format more.
+const MAX_DECIMALS: u32 = 100;
 
 #[derive(Debug, PartialEq, Eq, Serialize)]
 pub struct StoredTable {
@@ -38,7 +40,7 @@ pub struct Events {
     /// What the event itself contains, without its position on the chain.
     pub columns: Vec<Column>,
     pub latest: Vec<Event>,
-    /// For tables that were configured as token transfers.
+    /// For transfers of a single ERC-20 token whose decimals are known.
     pub token: Option<Token>,
 }
 
@@ -76,6 +78,7 @@ pub struct Event {
 /// Amounts are in the smallest unit of the token.
 #[derive(Debug, PartialEq, Eq, Serialize)]
 pub struct Token {
+    pub symbol: Option<String>,
     pub decimals: u32,
     pub amount: String,
     pub largest: Vec<Event>,
@@ -108,15 +111,13 @@ type Cached = Arc<tokio::sync::Mutex<Option<(Instant, Loaded)>>>;
 
 pub struct Database {
     pool: PgPool,
-    /// Decimals of the token by table.
-    tokens: HashMap<String, u32>,
     /// By table and number of blocks.
     cache: Mutex<HashMap<(String, i64), Cached>>,
 }
 
 impl Database {
     /// Connects on first use, so the page also starts before the database.
-    pub fn new(options: PgConnectOptions, tokens: HashMap<String, u32>) -> Self {
+    pub fn new(options: PgConnectOptions) -> Self {
         // Stops queries whose result nobody waits for any more.
         let timeout = format!("{}s", TIMEOUT.as_secs());
         let options = options.options([("statement_timeout", timeout)]);
@@ -125,7 +126,6 @@ impl Database {
             .connect_lazy_with(options);
         Self {
             pool,
-            tokens,
             cache: Mutex::default(),
         }
     }
@@ -220,6 +220,7 @@ impl Database {
         .fetch_one(&mut *tx)
         .await?;
         let columns = columns(&mut tx, table).await?;
+        let token = token(&mut tx, table).await?;
         let mut events = Events {
             chain,
             blocks: None,
@@ -243,22 +244,14 @@ impl Database {
             last,
         });
 
-        let transfer = match (self.tokens.get(table), &*events.columns) {
-            (Some(decimals), [_contract, from, to, amount])
-                if [&*from.ty, &*to.ty, &*amount.ty] == ["bytea", "bytea", "numeric"] =>
-            {
-                Some((
-                    *decimals,
-                    quote(&from.name),
-                    quote(&to.name),
-                    quote(&amount.name),
-                ))
-            }
-            (Some(_), _) => {
-                tracing::warn!(table, "not a token transfer");
-                None
-            }
-            (None, _) => None,
+        let transfer = match (token, &*events.columns) {
+            (Some(token), [_contract, from, to, amount]) => Some((
+                token,
+                quote(&from.name),
+                quote(&to.name),
+                quote(&amount.name),
+            )),
+            _ => None,
         };
         let amount = transfer.as_ref().map(|(.., amount)| &**amount);
         let total;
@@ -266,9 +259,10 @@ impl Database {
             reader.buckets(start, blocks / BUCKETS, amount).await?;
         let position = "block_number DESC, log_index DESC";
         events.latest = reader.events(&events.columns, position).await?;
-        if let Some((decimals, from, to, amount)) = transfer {
+        if let Some(((symbol, decimals), from, to, amount)) = transfer {
             let largest = format!("{amount} DESC, {position}");
             events.token = Some(Token {
+                symbol,
                 decimals,
                 amount: total.unwrap_or_default(),
                 largest: reader.events(&events.columns, &largest).await?,
@@ -278,6 +272,32 @@ impl Database {
         }
         Ok(events)
     }
+}
+
+/// Symbol and decimals of the token whose transfers the table holds. Amounts of
+/// several tokens cannot be added up.
+async fn token(
+    tx: &mut Transaction<'_, Postgres>,
+    table: &str,
+) -> sqlx::Result<Option<(Option<String>, u32)>> {
+    // An older indexer does not store it, and a failed query would end `tx`.
+    let is_stored = "SELECT to_regclass('_indexer_contracts') IS NOT NULL";
+    if !sqlx::query_scalar(is_stored).fetch_one(&mut **tx).await? {
+        return Ok(None);
+    }
+    let contracts: Vec<(Option<String>, Option<i16>)> = sqlx::query_as(
+        "SELECT symbol, decimals FROM _indexer_contracts JOIN _indexer_tables USING (table_name)
+         WHERE table_name = $1 AND is_token_transfer
+         LIMIT 2",
+    )
+    .bind(table)
+    .fetch_all(&mut **tx)
+    .await?;
+    let [(symbol, Some(decimals))] = &*contracts else {
+        return Ok(None);
+    };
+    let decimals = u32::try_from(*decimals).ok().filter(|n| *n <= MAX_DECIMALS);
+    Ok(decimals.map(|decimals| (symbol.clone(), decimals)))
 }
 
 async fn columns(tx: &mut Transaction<'_, Postgres>, table: &str) -> sqlx::Result<Vec<Column>> {

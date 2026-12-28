@@ -12,7 +12,7 @@ use std::{
 };
 
 use futures::future::join_all;
-use indexer_core::{Column, ColumnType, Table};
+use indexer_core::{Column, ColumnType, Contract, Description, Table};
 use indexer_dashboard::{Address, Blocks, Database, Events, StoredTable, router};
 use indexer_postgres::{PostgresSink, PostgresSinkConfig};
 use serde_json::{Value, json};
@@ -51,7 +51,7 @@ async fn drop_database(url: &str) {
         .unwrap();
 }
 
-/// Creates the tables `transfers` and `events`, which start at `start`.
+/// Creates the tables `transfers` of a token and `events`, which start at `start`.
 async fn create_tables(url: &str, start: u64) -> PgPool {
     let config = PostgresSinkConfig {
         url: url.into(),
@@ -82,7 +82,20 @@ async fn create_tables(url: &str, start: u64) -> PgPool {
         ("parts", ColumnType::Json),
     ];
     let tables = vec![table("transfers", &transfers), table("events", &events)];
-    PostgresSink::connect(config, tables).await.unwrap();
+    let sink = PostgresSink::connect(config, tables).await.unwrap();
+    let contract = |table: &str, is_token_transfer| Contract {
+        table: table.into(),
+        address: vec![0xcc],
+        is_token_transfer,
+    };
+    let contracts = [contract("transfers", true), contract("events", false)];
+    sink.register_contracts(&contracts).await.unwrap();
+    let token = Description {
+        name: Some("USD Coin".into()),
+        symbol: Some("USDC".into()),
+        decimals: Some(6),
+    };
+    sink.describe_contract(&[0xcc], &token).await.unwrap();
     PgPool::connect(url).await.unwrap()
 }
 
@@ -112,8 +125,7 @@ async fn store_up_to(pool: &PgPool, block: i64) {
 }
 
 fn database(url: &str) -> Database {
-    let tokens = [("transfers".into(), 6), ("events".into(), 6)];
-    Database::new(url.parse().unwrap(), tokens.into())
+    Database::new(url.parse().unwrap())
 }
 
 async fn load(database: &Database, table: &str) -> Arc<Events> {
@@ -165,7 +177,7 @@ async fn sums_token_transfers() {
         events.iter().map(|event| event.block).collect()
     };
     let token = events.token.as_ref().unwrap();
-    assert_eq!(token.decimals, 6);
+    assert_eq!((token.symbol.as_deref(), token.decimals), (Some("USDC"), 6));
     assert_eq!(token.amount, "123456789012345678901234567909");
     assert_eq!(numbers(&events.latest), [10_000, 8_276, 8_275, 8_201]);
     assert_eq!(numbers(&token.largest), [10_000, 8_276, 8_275, 8_201]);
@@ -260,8 +272,46 @@ async fn shows_any_event_from_the_start_of_the_indexer() {
         events.latest[0].values,
         ["0xcc", "-4", "true", "a \"b\"", "[\"5\", {}]"]
     );
-    // Configured as a token, but it has other columns.
+    // Events of the token contract, but no transfers.
     assert_eq!(events.token, None);
+    drop_database(&url).await;
+}
+
+#[tokio::test]
+#[ignore = "needs TEST_DATABASE_URL"]
+async fn amounts_need_a_single_token_with_known_decimals() {
+    let url = new_database("tokens").await;
+    let pool = create_tables(&url, 1).await;
+    store_up_to(&pool, 10_000).await;
+    transfer(&pool, 10_000, 0, 1, 2, "5").await;
+    let decimals = async |change: &'static str| {
+        sqlx::raw_sql(change).execute(&pool).await.unwrap();
+        let events = load(&database(&url), "transfers").await;
+        assert_eq!(events.count, 1);
+        events.token.as_ref().map(|token| token.decimals)
+    };
+    let set = "UPDATE _indexer_contracts SET symbol = NULL, decimals =";
+    for (value, expected) in [
+        ("0", Some(0)),
+        ("100", Some(100)),
+        ("101", None),
+        ("255", None),
+        ("NULL", None),
+        ("6", Some(6)),
+    ] {
+        let change = format!("{set} {value}").leak();
+        assert_eq!(decimals(change).await, expected, "{value}");
+    }
+    // Another token that nothing is known about yet, or that differs.
+    let second =
+        "INSERT INTO _indexer_contracts (table_name, address) VALUES ('transfers', '\\xdd')";
+    assert_eq!(decimals(second).await, None);
+    assert_eq!(
+        decimals("UPDATE _indexer_contracts SET decimals = 6").await,
+        None
+    );
+    // As an older indexer left it.
+    assert_eq!(decimals("DROP TABLE _indexer_contracts").await, None);
     drop_database(&url).await;
 }
 
@@ -317,7 +367,7 @@ async fn requests_that_wait_share_a_failure() {
         .await
         .unwrap();
     let options: PgConnectOptions = url.parse().unwrap();
-    let database = Database::new(options.options([("lock_timeout", "1s")]), [].into());
+    let database = Database::new(options.options([("lock_timeout", "1s")]));
     let started = Instant::now();
     let results = join_all((0..5).map(|_| database.events("transfers", 1_800))).await;
     assert!(results.iter().all(Result::is_err));
