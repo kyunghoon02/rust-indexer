@@ -1,0 +1,28 @@
+# The reliability case as a rust-indexer project, over a generated chain.
+name: reliability
+
+source:
+  type: evm
+  chain_id: 1
+  rpc_url: ${ETHEREUM_RPC}
+  start_block: 1000000
+  finality: latest
+
+processor:
+  type: evm_events
+  events:
+    - table: transfer
+      contract: "0x0000000000000000000000000000000000c0ffee"
+      event: Transfer(address indexed from_address, address indexed to_address, uint256 amount)
+    - table: metadata_update
+      contract: "0x0000000000000000000000000000000000c0ffee"
+      event: MetadataUpdated(string symbol, string name)
+
+sink:
+  type: postgres
+  url: ${DATABASE_URL}
+
+engine:
+  # The default of five seconds is meant for blocks of twelve. One second is
+  # what the Squid SDK project here sets, and what Ponder uses by default.
+  poll_interval_ms: 1000
