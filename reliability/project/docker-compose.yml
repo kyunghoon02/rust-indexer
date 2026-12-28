@@ -1,0 +1,16 @@
+name: rust-indexer-reliability
+
+volumes:
+  pgdata:
+
+services:
+  postgresql:
+    image: postgres:18
+    shm_size: 1g
+    restart: always
+    volumes:
+      - pgdata:/var/lib/postgresql
+    ports:
+      - ${RUST_INDEXER_PG_PORT:-5466}:5432
+    environment:
+      POSTGRES_PASSWORD: indexer
