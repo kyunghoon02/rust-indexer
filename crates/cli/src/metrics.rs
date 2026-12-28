@@ -38,11 +38,8 @@ fn describe() {
     );
     describe_counter!(
         "indexer_rpc_requests_total",
-        "Requests to the node by result"
+        "Requests to the nodes by endpoint and result"
     );
-    for result in ["ok", "rate_limited", "outage", "refused"] {
-        counter!("indexer_rpc_requests_total", "result" => result).absolute(0);
-    }
     for (name, description) in [
         ("indexer_blocks_total", "Blocks committed"),
         ("indexer_records_total", "Rows committed"),

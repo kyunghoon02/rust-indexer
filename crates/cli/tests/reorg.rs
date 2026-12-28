@@ -199,7 +199,7 @@ async fn database_follows_the_canonical_chain_through_reorgs() {
         ])
         .unwrap();
         let source = EvmSource::connect(EvmSourceConfig {
-            rpc_url: rpc_url.clone(),
+            rpc_urls: vec![rpc_url.clone()],
             chain_id,
             events: events.filters(),
             finality: Finality::Confirmations(0),

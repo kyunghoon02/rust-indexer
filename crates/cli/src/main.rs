@@ -66,7 +66,7 @@ async fn run(config: Config) -> Result<()> {
     let events: Vec<EventConfig> = events.into_iter().map(Into::into).collect();
     let processor = EvmEvents::new(&events).context("invalid processor config")?;
     let source = EvmSource::connect(EvmSourceConfig {
-        rpc_url,
+        rpc_urls: rpc_url.split(',').map(|url| url.trim().into()).collect(),
         chain_id,
         events: processor.filters(),
         finality: finality.into(),
