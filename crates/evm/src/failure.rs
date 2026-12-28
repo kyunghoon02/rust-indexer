@@ -64,6 +64,26 @@ impl Failure {
         }
     }
 
+    /// Asking again cannot help: the endpoint serves another chain, does not let
+    /// us in, or does not have the method. Everything else can pass. That goes
+    /// for invalid parameters too, which is what many nodes call a block that
+    /// they do not have yet.
+    pub fn is_fatal(&self) -> bool {
+        match self {
+            Self::WrongChain { .. } => true,
+            // Method not found.
+            Self::Rpc(RpcError::ErrorResp(payload)) => {
+                payload.code == -32601 && !payload.is_retry_err()
+            }
+            Self::Rpc(
+                RpcError::UnsupportedFeature(_)
+                | RpcError::LocalUsageError(_)
+                | RpcError::SerError(_),
+            ) => true,
+            _ => self.is_denied(),
+        }
+    }
+
     pub fn is_rate_limit(&self) -> bool {
         matches!(self, Self::Rpc(_))
             && self.is_transient()
@@ -202,6 +222,30 @@ mod tests {
         ] {
             assert!(!payload(code, message).is_outage(), "{message}");
         }
+    }
+
+    #[test]
+    fn only_hopeless_failures_are_fatal() {
+        for (code, message, fatal) in [
+            (-32000, "internal error", false),
+            // The block was replaced while we asked for it by its hash.
+            (-32000, "unknown block", false),
+            (-32603, "Internal JSON-RPC error.", false),
+            (
+                -32601,
+                "the method eth_getBlockReceipts does not exist",
+                true,
+            ),
+            (-32602, "invalid block range params", false),
+        ] {
+            assert_eq!(payload(code, message).is_fatal(), fatal, "{message}");
+        }
+        for (status, fatal) in [(401, true), (403, true), (429, false), (502, false)] {
+            let failure = Failure::Rpc(TransportErrorKind::http_error(status, String::new()));
+            assert_eq!(failure.is_fatal(), fatal, "{status}");
+        }
+        assert!(!Failure::Timeout.is_fatal());
+        assert!(!Failure::Missing("block 1".into()).is_fatal());
     }
 
     #[test]

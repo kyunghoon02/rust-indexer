@@ -154,7 +154,9 @@ pub struct EngineSection {
     max_batch_size: u64,
     concurrency: usize,
     poll_interval_ms: u64,
-    max_retries: u32,
+    /// Gives up after this many failed attempts in a row. Without it, waits
+    /// until the node works again.
+    max_retries: Option<u32>,
 }
 
 impl Default for EngineSection {
@@ -164,7 +166,7 @@ impl Default for EngineSection {
             max_batch_size: 2_000,
             concurrency: 4,
             poll_interval_ms: 5_000,
-            max_retries: 6,
+            max_retries: None,
         }
     }
 }
@@ -178,7 +180,7 @@ impl EngineSection {
             max_batch_size: self.max_batch_size,
             concurrency: self.concurrency,
             poll_interval: Duration::from_millis(self.poll_interval_ms),
-            max_retries: self.max_retries,
+            max_retries: self.max_retries.unwrap_or(u32::MAX),
             retry_backoff: Duration::from_millis(500),
         }
     }

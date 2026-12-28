@@ -457,10 +457,10 @@ impl Endpoints {
     pub fn error(&self, retries: &Retries<'_>, failure: &Failure) -> SourceError {
         let message = self.message(failure);
         // Another endpoint may have been able to answer, had it worked.
-        if failure.is_transient() || retries.is_transient {
-            SourceError::Transient(message)
-        } else {
+        if failure.is_fatal() && !retries.is_transient {
             SourceError::Fatal(message)
+        } else {
+            SourceError::Transient(message)
         }
     }
 }
