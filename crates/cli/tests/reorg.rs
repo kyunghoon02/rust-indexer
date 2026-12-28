@@ -21,17 +21,21 @@ fn transfer_topic() -> B256 {
 }
 
 /// Emits `Transfer(caller, 0x42, calldata)` and `Ping(calldata)` for every call.
-fn contract() -> Vec<u8> {
-    let runtime = [
+fn code() -> Vec<u8> {
+    [
         &hex!("60206000600037" "6042" "33" "7f")[..],
         transfer_topic().as_slice(),
         &hex!("60206000a3" "7f"),
         keccak256("Ping(uint256)").as_slice(),
         &hex!("60206000a100"),
     ]
-    .concat();
-    let length = u8::try_from(runtime.len()).unwrap();
-    [&[0x60, length][..], &hex!("8060093d393df3"), &runtime].concat()
+    .concat()
+}
+
+/// Creates a contract with this code.
+fn deployment(code: &[u8]) -> Vec<u8> {
+    let length = u8::try_from(code.len()).unwrap();
+    [&[0x60, length][..], &hex!("8060093d393df3"), code].concat()
 }
 
 struct Chain {
@@ -57,7 +61,7 @@ impl Chain {
             amount: 0,
         };
         let deployment = chain
-            .send(json!({ "data": hex::encode_prefixed(contract()) }))
+            .send(json!({ "data": hex::encode_prefixed(deployment(&code())) }))
             .await;
         chain.contract = deployment.contract_address.unwrap();
         // Bury the deployment, so that no reorg can remove it.
@@ -245,6 +249,10 @@ async fn database_follows_the_canonical_chain_through_reorgs() {
         let before = chain.logs(transfer_topic(), start).await.len();
         // Replaces the last blocks with empty ones of the same height.
         chain.request("anvil_reorg", json!([depth, []])).await;
+        // After several hundred blocks, Anvil 1.5 loses the code of contracts in
+        // a deep reorg. Without it, the next transfers would have no logs.
+        let code = json!([chain.contract, hex::encode_prefixed(code())]);
+        chain.request("anvil_setCode", code).await;
         orphaned += before - chain.logs(transfer_topic(), start).await.len();
         for (table, _) in &streams {
             assert_synced(&pool, &chain, table, start).await;

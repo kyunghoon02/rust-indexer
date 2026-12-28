@@ -64,6 +64,22 @@ async fn stored(stream: &str) -> (Vec<(Vec<u8>, i64)>, i64) {
     (rows, left)
 }
 
+/// Lets all leases of the stream expire. With short ones instead, a slow
+/// database would decide which of them are still valid.
+async fn expire(stream: &str) {
+    let pool = PgPool::connect(&url()).await.unwrap();
+    for table in ["_indexer_streams", "_indexer_segments"] {
+        sqlx::query(AssertSqlSafe(format!(
+            "UPDATE {table} SET lease_until = '-infinity'
+             WHERE stream = $1 AND lease_until IS NOT NULL"
+        )))
+        .bind(stream)
+        .execute(&pool)
+        .await
+        .unwrap();
+    }
+}
+
 /// Block `n` was produced by fork `blocks[n]`, which decides its hash and rows.
 struct Chain {
     blocks: Vec<u64>,
@@ -297,7 +313,7 @@ fn range(lease: &PostgresLease) -> BlockRange {
 async fn an_instance_that_lost_its_lease_cannot_write() {
     let stream = name("zombie");
     let chain = Chain::new(100, 29);
-    let pool = shared(&stream, 10, 100).await;
+    let pool = shared(&stream, 10, 60_000).await;
     let segment = BlockRange { from: 10, to: 19 };
 
     let slow = pool.acquire(backlog(19)).await.unwrap().unwrap();
@@ -307,13 +323,11 @@ async fn an_instance_that_lost_its_lease_cannot_write() {
     assert!(pool.acquire(backlog(19)).await.unwrap().is_none());
 
     // Renewing keeps it for longer than it was given for.
-    for _ in 0..4 {
-        tokio::time::sleep(Duration::from_millis(40)).await;
-        slow.renew().await.unwrap();
-    }
+    expire(&stream).await;
+    slow.renew().await.unwrap();
     assert!(pool.acquire(backlog(19)).await.unwrap().is_none());
 
-    tokio::time::sleep(Duration::from_millis(150)).await;
+    expire(&stream).await;
     let other = pool.acquire(backlog(19)).await.unwrap().unwrap();
     assert_eq!(range(&other), segment);
     assert_eq!(other.load().await.unwrap().cursor, Some(chain.block(14)));
@@ -335,7 +349,7 @@ async fn an_instance_that_lost_its_lease_cannot_write() {
     assert!(pool.acquire(backlog(29)).await.unwrap().is_none());
     let next = chain.commit(Some(19), BlockRange { from: 20, to: 20 });
     leader.commit(next).await.unwrap();
-    tokio::time::sleep(Duration::from_millis(150)).await;
+    expire(&stream).await;
     let next = chain.commit(Some(20), BlockRange { from: 21, to: 21 });
     // Nobody else came, so it may go on.
     leader.commit(next).await.unwrap();

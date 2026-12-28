@@ -9,9 +9,11 @@ permissions:
   contents: read
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
-  # Every commit on main gets a result; pull requests only need the latest one.
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  # Pull requests only need a result for the latest commit. Every commit on main
+  # has a group of its own, because a run that waits for another one in its group
+  # is cancelled as soon as a third one joins.
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || github.sha }}
+  cancel-in-progress: true
 
 env:
   CARGO_TERM_COLOR: always
