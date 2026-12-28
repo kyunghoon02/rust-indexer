@@ -230,13 +230,21 @@ async fn shows_any_event_from_the_start_of_the_indexer() {
         name: name.into(),
         rows,
         token,
+        saved_ago: None,
     };
     let usdc = TokenName {
         symbol: "USDC".into(),
         name: Some("USD Coin".into()),
     };
+    let hour_ago = "UPDATE _indexer_streams SET updated_at = now() - interval '1 hour'";
+    sqlx::query(hour_ago).execute(&pool).await.unwrap();
+    let mut tables = database.tables().await.unwrap();
+    for table in &mut tables {
+        let ago = table.saved_ago.take().unwrap();
+        assert!((3_600..3_660).contains(&ago), "{ago}");
+    }
     assert_eq!(
-        database.tables().await.unwrap(),
+        tables,
         [
             table("events", Some(1), None),
             table("transfers", None, Some(usdc))
@@ -365,8 +373,13 @@ async fn is_empty_until_blocks_are_stored() {
         (
             200,
             json!([
-                {"name": "events", "rows": null, "token": null},
-                {"name": "transfers", "rows": null, "token": {"symbol": "USDC", "name": "USD Coin"}},
+                {"name": "events", "rows": null, "token": null, "saved_ago": null},
+                {
+                    "name": "transfers",
+                    "rows": null,
+                    "token": {"symbol": "USDC", "name": "USD Coin"},
+                    "saved_ago": null,
+                },
             ])
         )
     );

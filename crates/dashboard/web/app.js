@@ -211,7 +211,7 @@ const selected = new Map();
  * Draws `value` of the buckets. The figure above shows the total, and the value
  * of a bucket while that is selected with the pointer or the keyboard.
  */
-function chart(id, figure, { label, total, buckets, value, write, isWhole, isCurve }) {
+function chart(id, figure, { name, label = name, part = `선택한 구간의 ${name}`, total, buckets, value, write, isWhole, isCurve }) {
   const values = buckets.map((bucket) => Number(value(bucket)));
   const scale = ticks(Math.max(...values), isWhole);
   const top = scale.at(-1);
@@ -263,8 +263,10 @@ function chart(id, figure, { label, total, buckets, value, write, isWhole, isCur
     selected.set(id, index);
     const bucket = buckets[index];
     const number = bucket ? value(bucket) : total;
-    byId(figure).replaceChildren(element("p", "", label), ...write(number));
+    byId(figure).replaceChildren(element("p", "", bucket ? part : label), ...write(number));
     guide.hidden = !bucket;
+    // The range of the bucket needs the place of the highest value.
+    plot.classList.toggle("selecting", Boolean(bucket));
     guide.style.left = percent(left(index ?? 0));
     mark.textContent = bucket ? span(bucket.blocks) : "";
     // Within the plot, also at its ends.
@@ -290,7 +292,7 @@ function chart(id, figure, { label, total, buckets, value, write, isWhole, isCur
   };
   plot.tabIndex = 0;
   plot.role = "slider";
-  plot.ariaLabel = `${label} 구간 선택`;
+  plot.ariaLabel = `${name} 구간 선택`;
   plot.ariaValueMin = "0";
   plot.ariaValueMax = String(buckets.length);
   plot.dataset.control = "plot";
@@ -308,6 +310,32 @@ function duration(seconds) {
 
 const key = (row) => `${row.tx}-${row.log_index}`;
 const eventName = (row) => `블록 ${row.block}, 로그 ${row.log_index}`;
+
+/** By list, what shows its latest rows once nobody reads the ones before any more. */
+const waiting = new Map();
+
+/** Shows the latest rows, unless someone reads the ones before. Then a button offers them. */
+function showLatest(id, rows, render) {
+  const [list, more] = [byId(id), byId(`${id}-more`)];
+  const keys = rows.map(key).join();
+  const update = () => {
+    waiting.delete(id);
+    more.hidden = true;
+    list.dataset.rows = keys;
+    render();
+  };
+  // While another tab is open, such as one of the links, nothing is :focus-visible.
+  const isLeft = document.hidden && list.contains(document.activeElement);
+  const isRead = isLeft || list.querySelector('[aria-expanded="true"], :focus-visible');
+  if (!isRead || list.dataset.rows === keys) return update();
+  waiting.set(id, () => showLatest(id, rows, render));
+  more.hidden = false;
+  more.onclick = () => {
+    for (const row of opened) if (row.startsWith(`${id}-`)) opened.delete(row);
+    update();
+    list.querySelector("button, a").focus();
+  };
+}
 
 /** How to show the values of an event. The last one of a transfer is its amount. */
 function formatter({ chain, columns, token }) {
@@ -382,8 +410,8 @@ function showTransfers(events) {
   const lines = (id, rows, hasBlock) => element("ol", "", ...rows.map((row) => transfer(id, row, events, hasBlock)));
   byId("largest").replaceChildren(lines("largest", events.token.largest, true));
   const byBlock = [...Map.groupBy(events.latest, (row) => row.block)];
-  byId("recent").replaceChildren(...byBlock.flatMap(([block, rows]) =>
-    [element("h3", "", element("small", "", "블록"), exact.format(block)), lines("recent", rows, false)]));
+  showLatest("recent", events.latest, () => byId("recent").replaceChildren(...byBlock.flatMap(([block, rows]) =>
+    [element("h3", "", element("small", "", "블록"), exact.format(block)), lines("recent", rows, false)])));
 }
 
 function showAddresses(id, rows, zero, { chain, token }) {
@@ -421,13 +449,13 @@ function show(events) {
   byId("density").textContent = rough.format(count / (stored.last - stored.first + 1));
   byId("last").textContent = exact.format(stored.last);
   const counts = {
-    label: "이벤트", total: count, buckets, value: (bucket) => bucket.count, isWhole: true,
+    name: "이벤트", total: count, buckets, value: (bucket) => bucket.count, isWhole: true,
     write: (number) => [element("strong", "", exact.format(number))],
   };
   if (count === 0) {
     for (const node of document.querySelectorAll(".events")) node.hidden = true;
     for (const node of document.querySelectorAll(".chart")) node.replaceChildren();
-    byId("main-figure").replaceChildren(element("p", "", counts.label), element("strong", "", "0"));
+    byId("main-figure").replaceChildren(element("p", "", counts.name), element("strong", "", "0"));
     return;
   }
   for (const node of document.querySelectorAll(".chart, details")) node.hidden = false;
@@ -440,7 +468,7 @@ function show(events) {
   ], buckets);
   if (!token) {
     chart("main-chart", "main-figure", { ...counts, isCurve: true });
-    showEvents("latest", latest, events);
+    showLatest("latest", latest, () => showEvents("latest", latest, events));
     return;
   }
   const total = units(token.amount, token.decimals);
@@ -449,11 +477,21 @@ function show(events) {
     if (token.symbol) large.append(element("span", "unit", token.symbol));
     return [large, small];
   };
-  chart("main-chart", "main-figure", { label: "전송량", total, buckets, value: amount, write, isCurve: true });
-  chart("count-chart", "count-figure", { ...counts, label: "전체" });
+  chart("main-chart", "main-figure", { name: "전송량", total, buckets, value: amount, write, isCurve: true });
+  chart("count-chart", "count-figure", { ...counts, name: "이벤트 수", label: "전체", part: "선택한 구간" });
   showTransfers(events);
   showAddresses("senders", token.senders, "발행", events);
   showAddresses("receivers", token.receivers, "소각", events);
+}
+
+/** How long ago something was. Seconds would only change all the time. */
+function ago(seconds) {
+  return seconds < 60 ? "방금" : `${duration(seconds)} 전`;
+}
+
+/** When the indexer last stored a block. The time goes on if it stops, or if the page cannot ask any more. */
+function showSaved() {
+  byId("saved").textContent = savedAt ? `${ago((Date.now() - savedAt) / 1000)} 저장` : "";
 }
 
 function status(message, isError = false) {
@@ -468,6 +506,8 @@ async function get(path) {
 }
 
 let table = params.get("table");
+/** By the clock of the browser. */
+let savedAt;
 let listed;
 let shown;
 let note = "";
@@ -477,9 +517,19 @@ const opened = new Set();
 function search() {
   const filter = byId("filter");
   const text = filter.hidden ? "" : filter.value.trim().toLowerCase();
-  for (const link of byId("tables").children) link.hidden = !link.firstChild.textContent.toLowerCase().includes(text);
+  const links = [...byId("tables").children];
+  for (const link of links) link.hidden = !link.firstChild.textContent.toLowerCase().includes(text);
+  byId("no-match").textContent = links.length && links.every((link) => link.hidden) ? "검색 결과가 없습니다." : "";
 }
 byId("filter").oninput = search;
+
+const scrollToCurrent = () => byId("tables").querySelector("[aria-current]")?.scrollIntoView({ block: "nearest" });
+
+/** Only on small screens, where the list would leave little room for the rest. */
+byId("browse").onclick = ({ currentTarget }) => {
+  currentTarget.ariaExpanded = String(currentTarget.ariaExpanded !== "true");
+  scrollToCurrent();
+};
 
 /**
  * What each table is called: the symbol of its token, or its name in words. If
@@ -514,30 +564,37 @@ function forget() {
   shown = undefined;
   selected.clear();
   opened.clear();
+  waiting.clear();
   main.hidden = true;
-  byId("ranges").replaceChildren();
+  for (const id of ["ranges", "recent", "latest"]) byId(id).replaceChildren();
 }
 
 async function refresh() {
-  const answer = await get("api/tables");
-  const tables = JSON.parse(answer);
+  const tables = JSON.parse(await get("api/tables"));
   if (!tables.some(({ name }) => name === table)) {
     // The one with the most events.
     table = tables.sort((a, b) => b.rows - a.rows)[0]?.name;
     forget();
   }
-  if (answer !== listed) {
+  const { saved_ago } = tables.find(({ name }) => name === table) ?? {};
+  savedAt = typeof saved_ago === "number" ? Date.now() - saved_ago * 1000 : undefined;
+  // The list does not show this, and it is always different.
+  const list = JSON.stringify(tables.map(({ saved_ago, ...table }) => table));
+  if (list !== listed) {
     const isFirst = !listed;
-    listed = answer;
+    listed = list;
     keepFocus(() => showTables(tables));
-    if (isFirst) byId("tables").querySelector("[aria-current]")?.scrollIntoView({ block: "nearest" });
+    if (isFirst) scrollToCurrent();
   }
   if (!tables.length) {
     return status("아직 저장된 이벤트가 없습니다. 인덱서가 시작되면 표시됩니다.");
   }
   const text = await get(`api/events?${new URLSearchParams({ table, blocks })}`);
   // Often still the same, since the server keeps results for a while.
-  if (text === shown) return status(note);
+  if (text === shown) {
+    for (const show of [...waiting.values()]) keepFocus(show);
+    return status(note);
+  }
 
   const events = JSON.parse(text);
   const seconds = CHAINS[events.chain]?.blockSeconds;
@@ -569,7 +626,11 @@ async function run() {
     if (error.status === 404) forget();
     status("데이터를 불러오지 못했습니다. 30초 뒤에 다시 시도합니다.", true);
   }
+  byId("loading").hidden = true;
+  showSaved();
   setTimeout(run, REFRESH_MS);
 }
 
 run();
+// Also while a request takes long.
+setInterval(showSaved, REFRESH_MS);

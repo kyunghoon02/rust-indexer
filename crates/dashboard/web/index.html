@@ -9,13 +9,19 @@
   <script type="module" src="app.js"></script>
 </head>
 <body>
+  <a class="skip" href="#page">본문으로 건너뛰기</a>
+
   <aside class="tile">
     <p class="brand">rust-indexer</p>
-    <input id="filter" type="search" placeholder="토큰이나 이벤트 찾기" aria-label="토큰이나 이벤트 찾기" hidden>
-    <nav id="tables" aria-label="테이블"></nav>
+    <button id="browse" type="button" aria-expanded="false" aria-controls="list">토큰이나 이벤트 찾기</button>
+    <div id="list">
+      <input id="filter" type="search" placeholder="토큰이나 이벤트 찾기" aria-label="토큰이나 이벤트 찾기" hidden>
+      <p id="no-match" role="status"></p>
+      <nav id="tables" aria-label="테이블"></nav>
+    </div>
   </aside>
 
-  <div class="page">
+  <div id="page" class="page" tabindex="-1">
     <header>
       <div>
         <h1 id="title">저장된 이벤트</h1>
@@ -24,6 +30,11 @@
       <nav id="ranges" aria-label="조회 범위"></nav>
     </header>
 
+    <div id="loading" aria-hidden="true">
+      <div class="tile"></div>
+      <div class="tile"></div>
+    </div>
+
     <main hidden>
       <section class="tile hero">
         <div class="summary">
@@ -31,7 +42,7 @@
           <dl class="strip">
             <div class="token"><dt>이벤트</dt><dd id="count"></dd></div>
             <div><dt>블록당 이벤트</dt><dd id="density"></dd></div>
-            <div><dt>마지막 블록</dt><dd id="last"></dd></div>
+            <div><dt>마지막 블록</dt><dd id="last"></dd><dd id="saved"></dd></div>
           </dl>
         </div>
         <div id="main-chart" class="chart events"></div>
@@ -44,6 +55,7 @@
         </section>
         <section class="tile">
           <h2>최근 전송</h2>
+          <button id="recent-more" class="more" type="button" hidden>새 전송 보기</button>
           <div id="recent" class="transfers"></div>
         </section>
       </div>
@@ -66,6 +78,7 @@
 
       <section id="other" class="tile events">
         <h2>최근 이벤트</h2>
+        <button id="latest-more" class="more" type="button" hidden>새 이벤트 보기</button>
         <p class="muted same"></p>
         <div class="scroll"><table id="latest"></table></div>
       </section>
