@@ -627,6 +627,8 @@ mod tests {
         finalized: Option<u64>,
         /// Refuses all requests because of a wrong API key.
         denied: bool,
+        /// Answers every call with an error of its own.
+        broken: bool,
         /// What `CONTRACT` returns for a function, or why it does not.
         contract: fn(&str) -> Result<&'static str, &'static str>,
     }
@@ -702,6 +704,7 @@ mod tests {
                 chain: "0x1",
                 finalized: Some(12),
                 denied: false,
+                broken: false,
                 contract: |_| Err("execution reverted"),
             })))
         }
@@ -756,6 +759,9 @@ mod tests {
         fn respond(&self, method: &str, params: &Value) -> Result<Value, &'static str> {
             let mut state = self.0.lock().unwrap();
             state.methods.push(method.into());
+            if state.broken {
+                return Err("internal error");
+            }
             let number = |value: &Value| {
                 let digits = value.as_str().unwrap().trim_start_matches("0x");
                 u64::from_str_radix(digits, 16).unwrap()
@@ -1320,6 +1326,20 @@ mod tests {
         node.edit(|state| state.limited = usize::MAX);
         let error = source.fetch(RANGE).await.unwrap_err();
         assert!(matches!(error, SourceError::Transient(_)), "{error}");
+    }
+
+    #[tokio::test]
+    async fn a_node_that_fails_the_smallest_request_may_recover() {
+        let node = Node::new();
+        let source = node.source(Finality::Finalized, Verification::None);
+        node.edit(|state| state.broken = true);
+        let block = BlockRange { from: 10, to: 10 };
+        let error = source.fetch(block).await.unwrap_err();
+        assert!(matches!(error, SourceError::Transient(_)), "{error}");
+        let error = source.heads().await.unwrap_err();
+        assert!(matches!(error, SourceError::Transient(_)), "{error}");
+        node.edit(|state| state.broken = false);
+        source.fetch(block).await.unwrap();
     }
 
     #[tokio::test]

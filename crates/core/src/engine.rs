@@ -34,6 +34,7 @@ pub struct EngineConfig {
     /// Chunks fetched at the same time.
     pub concurrency: usize,
     pub poll_interval: Duration,
+    /// Attempts in a row after which a failing source is given up on.
     pub max_retries: u32,
     /// Delay before the first retry; doubles on each further one.
     pub retry_backoff: Duration,
