@@ -9,12 +9,12 @@ use clap::{Parser, Subcommand};
 use futures::future::try_join_all;
 use indexer_clickhouse::{ClickhouseSink, ClickhouseSinkConfig};
 use indexer_core::{CancellationToken, Contract, Engine, Outcome, Processor, SinkError};
-use indexer_evm::{EventConfig, EvmEvents, EvmSource, EvmSourceConfig};
+use indexer_evm::{EvmEvents, EvmSource, EvmSourceConfig};
 use indexer_postgres::{PostgresSink, PostgresSinkConfig, SharedPostgres};
 use tracing::{info, warn};
 use tracing_subscriber::EnvFilter;
 
-use crate::config::{Config, ProcessorConfig, SinkConfig, SourceConfig};
+use crate::config::{Config, SinkConfig, SourceConfig};
 
 /// Limits how long the names of the contracts can delay the start.
 const DESCRIBE_TIMEOUT: Duration = Duration::from_secs(15);
@@ -66,9 +66,11 @@ async fn run(config: Config) -> Result<()> {
         max_concurrent_requests,
         max_header_batch,
     } = config.source;
-    let ProcessorConfig::EvmEvents { events } = config.processor;
 
-    let events: Vec<EventConfig> = events.into_iter().map(Into::into).collect();
+    let events = config
+        .processor
+        .events(chain_id)
+        .context("invalid processor config")?;
     let processor = EvmEvents::new(&events).context("invalid processor config")?;
     let source = EvmSource::connect(EvmSourceConfig {
         rpc_urls: rpc_url.split(',').map(|url| url.trim().into()).collect(),

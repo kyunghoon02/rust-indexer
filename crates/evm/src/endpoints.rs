@@ -74,6 +74,8 @@ pub struct Endpoint {
     pub batch: AdaptiveSize,
     /// Smallest number of blocks that a log request was refused for.
     refused: AtomicU64,
+    /// Whether it only takes requests for the logs of a few contracts.
+    pub few_contracts: AtomicBool,
     permits: Semaphore,
 }
 
@@ -97,6 +99,7 @@ impl Endpoint {
             throttle: Throttle::new(patience.timeout, patience.max_pause),
             batch: AdaptiveSize::new(FIRST_BATCH, max.header_batch),
             refused: AtomicU64::new(u64::MAX),
+            few_contracts: AtomicBool::new(false),
             permits: Semaphore::new(max.concurrent_requests),
         }
     }

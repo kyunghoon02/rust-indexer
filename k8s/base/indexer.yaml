@@ -10,10 +10,14 @@ source:
 
 processor:
   type: evm_events
+  # Transfers of these tokens, each in a table like usdc_transfers.
+  tokens: [
+    USDT, USDC, DAI, USDS, USDe, sUSDe, PYUSD,
+    WETH, stETH, wstETH, weETH, rETH, WBTC, cbBTC,
+    LINK, UNI, AAVE, LDO, CRV, COMP, SKY, MKR, ENS, ENA, ONDO, GRT, ARB, POL,
+    SHIB, PEPE,
+  ]
   events:
-    - table: usdc_transfers
-      contract: "0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48"
-      event: Transfer(address indexed from_address, address indexed to_address, uint256 amount)
     - table: weth_usdc_swaps
       contract: "0x88e6A0c2dDD26FEEb64F039a2c41296FcB3f5640" # USDC/WETH 0.05%
       event: Swap(address indexed sender, address indexed recipient, int256 amount0, int256 amount1, uint160 sqrtPriceX96, uint128 liquidity, int24 tick)

@@ -2,13 +2,13 @@
 
 [![CI](https://github.com/kyunghoon02/rust-indexer/actions/workflows/ci.yml/badge.svg)](https://github.com/kyunghoon02/rust-indexer/actions/workflows/ci.yml)
 
-내 서비스에 필요한 컨트랙트 이벤트를 빠짐없이, 중복 없이 내 DB에 넣어 주는 이더리움 인덱서다. 저장할 이벤트를 YAML에 적으면 JSON-RPC로 받아 PostgreSQL이나 ClickHouse에 저장한다. 프로세스가 죽거나, reorg가 나거나, RPC가 멈추거나 로그를 빠뜨려도 DB가 체인과 어긋나지 않게 만들었다.
+내 서비스에 필요한 컨트랙트 이벤트를 빠짐없이, 중복 없이 내 DB에 넣어 주는 이더리움 인덱서다. 저장할 토큰이나 이벤트를 YAML에 적으면 JSON-RPC로 받아 PostgreSQL이나 ClickHouse에 저장한다. 프로세스가 죽거나, reorg가 나거나, RPC가 멈추거나 로그를 빠뜨려도 DB가 체인과 어긋나지 않게 만들었다.
 
 - 인스턴스를 강제 종료해도 다른 인스턴스가 8~13초 뒤 이어받는다. 이 실험에서 저장한 452,500행에 누락과 중복이 없었다. ([장애 실험](#장애-실험))
 - 공개 벤치마크의 안정성 시험 48개를 모두 통과했다. ([안정성 시험](#안정성-시험))
 - RPC로 직접 읽으면 105초 걸리는 하루치 USDC 전송을 약 1초 만에 조회한다. ([RPC를 직접 조회할 때와 비교](#rpc를-직접-조회할-때와-비교))
 
-![USDC 전송의 블록 구간별 전송량과 금액이 큰 전송을 보여 주는 웹 대시보드](docs/dashboard.png)
+![토큰 목록과 USDC의 블록 구간별 전송량, 금액이 큰 전송을 보여 주는 웹 대시보드](docs/dashboard.png)
 
 ## RPC를 직접 조회할 때와 비교
 
@@ -81,13 +81,16 @@ cargo run --release -- run --config indexer.example.yaml
 ```yaml
 processor:
   type: evm_events
+  tokens: [USDC, USDT, WETH]
   events:
-    - table: usdc_transfers
-      contract: "0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48"
-      event: Transfer(address indexed from_address, address indexed to_address, uint256 amount)
+    - table: weth_usdc_swaps
+      contract: "0x88e6A0c2dDD26FEEb64F039a2c41296FcB3f5640"
+      event: Swap(address indexed sender, address indexed recipient, int256 amount0, int256 amount1, uint160 sqrtPriceX96, uint128 liquidity, int24 tick)
 ```
 
-이벤트마다 테이블이 하나씩 만들어지고, 파라미터가 컬럼이 된다. `contract`에 주소를 여러 개 적으면 그 컨트랙트들의 이벤트가 한 테이블에 저장된다. 어느 컨트랙트에서 나온 로그인지는 `contract_address` 컬럼에 남는다.
+`tokens`에는 토큰의 심볼을 적는다. 토큰마다 `usdc_transfers` 같은 테이블에 전송을 저장한다. 같은 심볼의 토큰은 누구나 만들 수 있으므로, 주소를 확인해 둔 [이더리움 토큰 30개](crates/evm/src/tokens.rs)만 심볼로 적을 수 있다. 다른 토큰은 `events`에 컨트랙트 주소를 적는다.
+
+`events`에는 저장할 이벤트를 적는다. 이벤트마다 테이블이 하나씩 만들어지고, 파라미터가 컬럼이 된다. `contract`에 주소를 여러 개 적으면 그 컨트랙트들의 이벤트가 한 테이블에 저장된다. 어느 컨트랙트에서 나온 로그인지는 `contract_address` 컬럼에 남는다.
 
 파라미터 이름은 바꿔도 되지만 타입과 `indexed`는 컨트랙트와 같아야 한다. `sqrtPriceX96` 같은 이름은 `sqrt_price_x96`으로 바뀐다.
 
@@ -303,13 +306,15 @@ $env:ETH_RPC_URL = "https://..."
 docker compose --profile app up -d --build --scale indexer=3
 ```
 
-대시보드는 http://localhost:3000/d/indexer 에서 볼 수 있다. `docker kill rust-indexer-indexer-1`로 하나를 죽이면 10초쯤 뒤에 다른 인스턴스가 이어받는다. 저장할 이벤트는 `docker/indexer.yaml`에서 바꾼다.
+대시보드는 http://localhost:3000/d/indexer 에서 볼 수 있다. `docker kill rust-indexer-indexer-1`로 하나를 죽이면 10초쯤 뒤에 다른 인스턴스가 이어받는다.
+
+기본 설정은 토큰 30개의 전송과 Uniswap 스왑, Aave 대출을 저장한다. 하루에 약 150만 건, 440MB가 쌓인다(2026년 12월). 저장할 토큰과 이벤트, 시작할 블록은 `docker/indexer.yaml`에서 바꾼다.
 
 ## 웹 대시보드
 
 저장한 이벤트를 보여 주는 화면이다. 위 명령을 실행하면 같이 뜨고, http://localhost:8080 에서 볼 수 있다. PostgreSQL에 저장할 때만 쓸 수 있다.
 
-인덱서가 만든 테이블을 DB에서 찾으므로 이벤트를 바꿔도 화면은 고칠 필요가 없다. 어떤 이벤트든 블록 구간별 개수와 최근 이벤트가 나온다. ERC-20 토큰 하나의 전송이라면 전송량, 금액이 큰 전송, 많이 보내고 받은 주소도 나온다. 토큰 여러 개를 한 테이블에 모으면 단위가 달라 합산할 수 없으므로, 이때는 일반 이벤트로 보여 준다. 행을 펼치면 줄여서 보여 준 주소와 큰 숫자를 전부 볼 수 있다.
+인덱서가 만든 테이블을 DB에서 찾으므로 이벤트를 바꿔도 화면은 고칠 필요가 없다. 왼쪽 목록은 토큰 심볼이나 이벤트 이름으로 검색한다. 어떤 이벤트든 블록 구간별 개수와 최근 이벤트가 나온다. ERC-20 토큰 하나의 전송이라면 전송량, 금액이 큰 전송, 많이 보내고 받은 주소도 나온다. 토큰 여러 개를 한 테이블에 모으면 단위가 달라 합산할 수 없으므로, 이때는 일반 이벤트로 보여 준다. 행을 펼치면 줄여서 보여 준 주소와 큰 숫자를 전부 볼 수 있다.
 
 빠짐없이 저장된 블록까지만 집계한다. 조회하는 동안 새 블록이 저장돼도 숫자끼리 어긋나지 않도록, 한 화면의 값은 모두 같은 시점의 데이터에서 읽는다.
 
@@ -336,7 +341,7 @@ kubectl -n indexer port-forward svc/grafana 3000:3000
 
 Grafana 주소는 위와 같고, 인스턴스가 Pod 이름으로 표시된다. 웹 대시보드는 `kubectl -n indexer port-forward svc/dashboard 8080:8080`을 실행하면 http://localhost:8080 에서 볼 수 있다. 다 쓴 뒤에는 `kind delete cluster --name rust-indexer`로 지운다.
 
-`k8s/base`에는 인덱서만 있다. 다른 클러스터에 배포할 때는 `k8s/base`를 가져다 이미지 주소를 바꾸고, `DATABASE_URL`과 `ETH_RPC_URL`이 든 `indexer` Secret을 만든다. 저장할 이벤트는 `k8s/base/indexer.yaml`에서 바꾼다.
+`k8s/base`에는 인덱서만 있다. 다른 클러스터에 배포할 때는 `k8s/base`를 가져다 이미지 주소를 바꾸고, `DATABASE_URL`과 `ETH_RPC_URL`이 든 `indexer` Secret을 만든다. 저장할 토큰과 이벤트는 `k8s/base/indexer.yaml`에서 바꾼다.
 
 - Pod를 정상 종료하면 맡은 작업을 바로 반납한다. 강제 종료되면 `lease_seconds`가 지난 뒤 다른 Pod가 이어받는다.
 - 인덱서는 요청을 받는 서버가 아니라서 readiness probe가 없다. 대신 새 Pod가 10초 동안 떠 있어야 다음 Pod를 교체한다. 설정이 잘못돼서 새 Pod가 바로 죽으면 기존 Pod는 그대로 남는다.
@@ -370,9 +375,11 @@ RPC가 에러 없이 일부 로그를 빼고 응답하는 경우가 있다. 응�
 | `bloom` (기본값) | 헤더의 `logsBloom`과 비교. 블록의 로그가 전부 누락된 경우를 찾음 |
 | `receipts` | 블록마다 영수증을 전부 받아 `receiptsRoot`와 비교. 일부 누락도 찾지만 느림 |
 
+`logsBloom`은 찾는 로그가 없는 블록에도 있을 수 있다고 표시하곤 한다. 그때도 영수증을 받아 확인한다. 메인넷은 블록마다 로그가 많아 이런 일이 흔하다. 블록 1,000개로 재 보니, 찾는 로그가 없는 블록의 30~56%에서 영수증을 받아야 했다(2026년 12월, 컨트랙트마다 다름). 이벤트가 드물고 속도가 더 중요하면 `none`을 쓴다.
+
 ## 성능
 
-공개 RPC는 한 번에 조회할 수 있는 블록 수가 저마다 다르다. drpc 무료 플랜은 100개, 1rpc는 50개였고(2026년 12월) 에러 메시지도 제각각이었다. 그래서 메시지에서 한도를 읽어 내는 대신, 요청이 성공하면 범위를 늘리고 실패하면 줄인다. 헤더 배치 크기도 같은 방식으로 정한다.
+공개 RPC는 한 번에 조회할 수 있는 블록 수가 저마다 다르다. drpc 무료 플랜은 100개, 1rpc는 50개였고(2026년 12월) 에러 메시지도 제각각이었다. 그래서 메시지에서 한도를 읽어 내는 대신, 요청이 성공하면 범위를 늘리고 실패하면 줄인다. 헤더 배치 크기도 같은 방식으로 정한다. 한 번에 컨트랙트를 10개까지만 받는 RPC도 있어서, 거절되면 최대 10개씩 나눠 요청한다.
 
 아래는 응답에 50ms가 걸리는 mock 노드와 실제 PostgreSQL로 측정한 결과다. "개선 전"은 조회 범위를 고정하고, 헤더를 하나씩 요청하고, `INSERT`로 저장하던 버전이다.
 
@@ -385,6 +392,8 @@ RPC가 에러 없이 일부 로그를 빼고 응답하는 경우가 있다. 응�
 | 로그가 드문 컨트랙트, `bloom`, 범위 100 / 배치 3 제한 | 125 블록/초 | 266 블록/초 |
 | DB 저장만, 1만 행씩 | 138,000 행/초 | 189,000 행/초 |
 | DB 저장만, 1행씩 | 218 커밋/초 | 267 커밋/초 |
+
+mock 노드의 블록에는 다른 컨트랙트의 로그가 없다. 메인넷에서 드문 이벤트를 `bloom`으로 받으면 [영수증을 더 받아야 해서](#로그-누락) 이보다 느리다.
 
 인스턴스를 늘렸을 때의 결과는 다음과 같다. 블록당 로그가 100개이고 `bloom`을 쓴다. mock 노드는 인스턴스마다 하나씩 두고, PostgreSQL은 하나를 같이 쓴다.
 
@@ -415,7 +424,7 @@ cargo run --release -p indexer-bench
 
 ## 한계
 
-- 이미 만든 인덱서에는 이벤트를 추가하거나 뺄 수 없다. `name`과 테이블 이름을 새로 정해서 처음부터 받아야 한다.
+- 이미 만든 인덱서에는 토큰이나 이벤트를 추가하거나 뺄 수 없다. `name`과 테이블 이름을 새로 정해서 처음부터 받아야 한다.
 - 팩토리가 새로 배포하는 컨트랙트는 자동으로 추가되지 않는다. 주소를 직접 적어야 한다.
 - `anonymous` 이벤트는 지원하지 않는다.
 - `bloom`은 한 블록에서 로그가 일부만 누락되면 찾지 못한다. `receipts`를 써야 한다.

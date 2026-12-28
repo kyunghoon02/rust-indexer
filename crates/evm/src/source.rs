@@ -1,6 +1,8 @@
 use std::{
+    cmp::Reverse,
     collections::{HashMap, HashSet},
     future::Future,
+    sync::{Mutex, atomic::Ordering::Relaxed},
     time::Duration,
 };
 
@@ -30,6 +32,9 @@ use crate::{
 
 /// Rate limits in a row after which a batch is assumed to be too large.
 const LIMITS_PER_BATCH: u32 = 4;
+/// Contracts per call for nodes that do not take all of them at once. Some
+/// public ones allow no more than this.
+const FEW_CONTRACTS: usize = 10;
 /// Finality advances every few minutes, and an older block is still final.
 const FINALIZED_MAX_AGE: Duration = Duration::from_secs(60);
 
@@ -87,9 +92,18 @@ pub struct EvmSource {
     events: HashSet<EventFilter>,
     contracts: HashSet<Address>,
     topics: HashSet<B256>,
-    /// What each event alone adds to a block's bloom filter.
-    blooms: Vec<Bloom>,
+    /// What each event alone adds to a block's bloom filter, by contract.
+    blooms: Vec<(Address, Bloom)>,
+    /// Roughly the number of blocks in which each contract had logs so far.
+    activity: Mutex<HashMap<Address, u64>>,
     config: EvmSourceConfig,
+}
+
+struct Answer {
+    logs: Vec<Log>,
+    /// Contracts that were asked for together. Behind a gateway, each of these
+    /// calls can reach another node.
+    calls: Vec<Vec<Address>>,
 }
 
 impl EvmSource {
@@ -120,7 +134,7 @@ impl EvmSource {
         let bloom = |event: &EventFilter| {
             let mut bloom = Bloom::ZERO;
             bloom.accrue_raw_log(event.contract, &[event.topic]);
-            bloom
+            (event.contract, bloom)
         };
         let limits = Limits {
             concurrent_requests: config.max_concurrent_requests,
@@ -131,6 +145,7 @@ impl EvmSource {
             contracts: events.iter().map(|event| event.contract).collect(),
             topics: events.iter().map(|event| event.topic).collect(),
             blooms: events.iter().map(bloom).collect(),
+            activity: Mutex::default(),
             events,
             config,
         })
@@ -246,19 +261,79 @@ impl EvmSource {
     }
 
     /// Fetches the logs of several blocks with one request.
-    async fn range_logs(&self, range: BlockRange) -> Result<Vec<Log>, SourceError> {
-        let filter = &self.filter().from_block(range.from).to_block(range.to);
-        self.for_blocks(range.to - range.from + 1, |slot| {
-            let request = get_logs(slot.endpoint, filter);
+    async fn range_logs(&self, range: BlockRange) -> Result<Answer, SourceError> {
+        let filter = self.filter().from_block(range.from).to_block(range.to);
+        self.logs(&filter, range.to - range.from + 1).await
+    }
+
+    async fn logs(&self, filter: &Filter, blocks: u64) -> Result<Answer, SourceError> {
+        self.for_blocks(blocks, |slot| {
+            let request = self.get_logs(slot.endpoint, filter);
             self.endpoints.attempt(slot, request)
         })
         .await
     }
 
+    /// Asks an endpoint for all contracts at once, unless it does not take that.
+    async fn get_logs(&self, endpoint: &Endpoint, filter: &Filter) -> Result<Answer, Failure> {
+        let has_many = self.contracts.len() > FEW_CONTRACTS;
+        if !has_many || !endpoint.few_contracts.load(Relaxed) {
+            let failure = match endpoint.provider.get_logs(filter).await {
+                Ok(logs) => {
+                    let calls = vec![self.contracts.iter().copied().collect()];
+                    return Ok(Answer { logs, calls });
+                }
+                Err(error) => Failure::Rpc(error),
+            };
+            // If it is about something else, the next request fails as well.
+            if !has_many || !failure.may_be_too_many_contracts() {
+                return Err(failure);
+            }
+        }
+        let answer = self.get_grouped_logs(&endpoint.provider, filter).await?;
+        endpoint.few_contracts.store(true, Relaxed);
+        Ok(answer)
+    }
+
+    /// Asks for a few contracts per call, but with one HTTP request.
+    async fn get_grouped_logs(
+        &self,
+        provider: &DynProvider,
+        filter: &Filter,
+    ) -> Result<Answer, Failure> {
+        let calls = self.groups();
+        let mut batch = BatchRequest::new(provider.client());
+        let answers = calls
+            .iter()
+            .map(|contracts| {
+                let filter = filter.clone().address(contracts.clone());
+                batch.add_call("eth_getLogs", &(filter,))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        batch.send().await?;
+        let logs: Vec<Vec<Log>> = try_join_all(answers).await?;
+        let logs = logs.concat();
+        Ok(Answer { logs, calls })
+    }
+
+    /// Deals the contracts out so that the busy ones are in different groups.
+    /// Then few groups have no logs in a block, which is a reason to fetch its
+    /// receipts.
+    fn groups(&self) -> Vec<Vec<Address>> {
+        let mut contracts: Vec<_> = self.contracts.iter().copied().collect();
+        {
+            let activity = self.activity.lock().unwrap();
+            contracts.sort_by_key(|contract| (Reverse(activity.get(contract)), *contract));
+        }
+        let count = contracts.len().div_ceil(FEW_CONTRACTS);
+        let group = |first| contracts.iter().skip(first).step_by(count).copied();
+        (0..count).map(|first| group(first).collect()).collect()
+    }
+
     /// Fetches the logs of some blocks and the first and last header, all from
     /// the same endpoint. If it did not have the blocks, it could say that there
     /// are no logs, and headers from elsewhere would hide that.
-    async fn unverified(&self, range: BlockRange) -> Result<(Vec<Header>, Vec<Log>), SourceError> {
+    async fn unverified(&self, range: BlockRange) -> Result<(Vec<Header>, Answer), SourceError> {
         let filter = &self.filter();
         self.for_blocks(range.to - range.from + 1, |slot| async move {
             let endpoint = slot.endpoint;
@@ -272,12 +347,13 @@ impl EvmSource {
                 let header = header(slot, range.from).await?;
                 // Asking by hash ties the logs to this header, even during a reorg.
                 let filter = filter.clone().at_block_hash(header.hash);
-                let logs = get_logs(endpoint, &filter);
+                let logs = self.get_logs(endpoint, &filter);
                 let logs = self.endpoints.attempt(endpoint.slot().await, logs).await?;
                 return Ok((vec![header], logs));
             }
             let filter = filter.clone().from_block(range.from).to_block(range.to);
-            let logs = self.endpoints.attempt(slot, get_logs(endpoint, &filter));
+            let logs = self.get_logs(endpoint, &filter);
+            let logs = self.endpoints.attempt(slot, logs);
             let first = async { header(endpoint.slot().await, range.from).await };
             let last = async { header(endpoint.slot().await, range.to).await };
             let (logs, first, last) = tokio::try_join!(logs, first, last)?;
@@ -311,11 +387,12 @@ impl EvmSource {
         })
     }
 
-    /// Whether the header's bloom filter allows for a wanted log. It can be
-    /// wrong when it says yes, never when it says no.
-    fn may_contain_logs(&self, header: &Header) -> bool {
-        let blooms = &self.blooms;
-        blooms.iter().any(|bloom| header.logs_bloom.contains(bloom))
+    /// Whether the header's bloom filter allows for a wanted log of these
+    /// contracts. It can be wrong when it says yes, never when it says no.
+    fn may_contain_logs(&self, header: &Header, contracts: &HashSet<Address>) -> bool {
+        self.blooms.iter().any(|(contract, bloom)| {
+            contracts.contains(contract) && header.logs_bloom.contains(bloom)
+        })
     }
 
     /// Rejects logs that were not asked for or that come from another fork.
@@ -355,15 +432,28 @@ impl EvmSource {
         Ok(())
     }
 
-    /// Adds the logs of blocks that the node wrongly reported as having none.
-    async fn fill_gaps(&self, logs: &mut Vec<Log>, headers: &[Header]) -> Result<(), SourceError> {
-        // One log of each block that has any.
+    /// Adds the logs of blocks for which a call wrongly returned none.
+    async fn fill_gaps(
+        &self,
+        logs: &mut Vec<Log>,
+        calls: &[Vec<Address>],
+        headers: &[Header],
+    ) -> Result<(), SourceError> {
+        // One log of each contract in each block.
         let seen: HashMap<_, _> = logs
             .iter()
-            .filter_map(|log| Some((log.block_number?, log)))
+            .filter_map(|log| Some(((log.block_number?, log.address()), log)))
             .collect();
+        {
+            let mut activity = self.activity.lock().unwrap();
+            for (_, contract) in seen.keys() {
+                *activity.entry(*contract).or_default() += 1;
+            }
+        }
         let is_uncovered = |header: &&Header| {
-            seen.get(&header.number).is_some_and(|log| {
+            let mut contracts = self.contracts.iter();
+            let log = contracts.find_map(|contract| seen.get(&(header.number, *contract)));
+            log.is_some_and(|log| {
                 let topics = &log.topics()[..1];
                 !header.logs_bloom.contains_raw_log(log.address(), topics)
             })
@@ -376,11 +466,17 @@ impl EvmSource {
                 header.number
             )));
         }
-        let suspects = headers
-            .iter()
-            .filter(|header| !seen.contains_key(&header.number) && self.may_contain_logs(header));
-        for (header, missing) in try_join_all(suspects.map(|header| async move {
-            Ok::<_, SourceError>((header, self.logs_from_receipts(header).await?))
+        let suspects = headers.iter().filter_map(|header| {
+            let has_logs = |contract: &Address| seen.contains_key(&(header.number, *contract));
+            let silent = calls.iter().filter(|call| !call.iter().any(has_logs));
+            let silent: HashSet<_> = silent.flatten().copied().collect();
+            self.may_contain_logs(header, &silent)
+                .then_some((header, silent))
+        });
+        for (header, missing) in try_join_all(suspects.map(|(header, silent)| async move {
+            let mut missing = self.logs_from_receipts(header).await?;
+            missing.retain(|log| silent.contains(&log.address()));
+            Ok::<_, SourceError>((header, missing))
         }))
         .await?
         {
@@ -548,29 +644,31 @@ impl Source for EvmSource {
         let single = range.from == range.to;
         let numbers: Vec<u64> = (range.from..=range.to).collect();
 
-        let (headers, mut logs) = if verification == Verification::None {
+        let (headers, answer) = if verification == Verification::None {
             self.unverified(range).await?
         } else if verification == Verification::Receipts {
             let headers = self.headers(&numbers).await?;
             let logs = try_join_all(headers.iter().map(|header| self.logs_from_receipts(header)));
             let logs = logs.await?.concat();
-            (headers, logs)
+            let calls = vec![];
+            (headers, Answer { logs, calls })
         } else if single {
             // Asking by hash ties the logs to this header, even during a reorg.
             let headers = self.headers(&numbers).await?;
-            let filter = &self.filter().at_block_hash(headers[0].hash);
-            let find = |provider: DynProvider| async move { Ok(provider.get_logs(filter).await?) };
-            let logs = self.endpoints.call(find).await?;
-            (headers, logs)
+            let filter = self.filter().at_block_hash(headers[0].hash);
+            let answer = self.logs(&filter, 1).await?;
+            (headers, answer)
         } else {
             // The logs go first in the queue for permits: if the node refuses
             // the range, the headers still waiting are never requested.
-            let (logs, headers) = tokio::try_join!(self.range_logs(range), self.headers(&numbers))?;
-            (headers, logs)
+            let answer = self.range_logs(range);
+            let (answer, headers) = tokio::try_join!(answer, self.headers(&numbers))?;
+            (headers, answer)
         };
+        let Answer { mut logs, calls } = answer;
         self.check_logs(&logs, range, &headers)?;
         if verification == Verification::Bloom {
-            self.fill_gaps(&mut logs, &headers).await?;
+            self.fill_gaps(&mut logs, &calls, &headers).await?;
         }
         // Not earlier: any log shows that the node did not skip the block.
         logs.retain(|log| self.is_wanted(log));
@@ -587,10 +685,6 @@ impl Source for EvmSource {
             items: logs,
         })
     }
-}
-
-async fn get_logs(endpoint: &Endpoint, filter: &Filter) -> Result<Vec<Log>, Failure> {
-    Ok(endpoint.provider.get_logs(filter).await?)
 }
 
 /// Fetches blocks without their transactions in one HTTP request.
@@ -668,6 +762,8 @@ mod tests {
         batches: Vec<usize>,
         max_batch: usize,
         max_range: u64,
+        /// Contracts in one `eth_getLogs`.
+        max_addresses: usize,
         /// Fails this many of the next HTTP requests as overloaded.
         outage: usize,
         /// Refuses this many of the next HTTP requests because of a rate limit.
@@ -752,6 +848,7 @@ mod tests {
                 batches: vec![],
                 max_batch: usize::MAX,
                 max_range: u64::MAX,
+                max_addresses: usize::MAX,
                 outage: 0,
                 limited: 0,
                 delay: Duration::ZERO,
@@ -836,6 +933,9 @@ mod tests {
                 }
                 "eth_getLogs" => {
                     let filter = &params[0];
+                    if filter["address"].as_array().map_or(1, Vec::len) > state.max_addresses {
+                        return Err("A maximum of 10 addresses is allowed.");
+                    }
                     let by_hash = filter["blockHash"].as_str();
                     if by_hash.is_none()
                         && number(&filter["toBlock"]) - number(&filter["fromBlock"])
@@ -1385,6 +1485,79 @@ mod tests {
         node.edit(|state| state.limited = usize::MAX);
         let error = source.fetch(RANGE).await.unwrap_err();
         assert!(matches!(error, SourceError::Transient(_)), "{error}");
+    }
+
+    #[tokio::test]
+    async fn many_contracts_are_asked_for_in_groups() {
+        let node = Node::new();
+        node.edit(|state| state.max_addresses = 10);
+        // The one with logs is in one of three groups.
+        let mut events: Vec<_> = (100..120)
+            .map(|n| (Address::repeat_byte(n), TOPIC))
+            .collect();
+        events.push((CONTRACT, TOPIC));
+        for mode in [Verification::None, Verification::Bloom] {
+            let source = node.source_of(&events, Finality::Finalized, mode);
+            let calls = node.calls("eth_getLogs");
+            let chunk = source.fetch(RANGE).await.unwrap();
+            assert_eq!(positions(&chunk), COMPLETE, "{mode:?}");
+            // One was refused, and from then on it is no longer tried.
+            assert_eq!(node.calls("eth_getLogs") - calls, 1 + 3);
+            let block = BlockRange { from: 11, to: 11 };
+            let chunk = source.fetch(block).await.unwrap();
+            assert_eq!(positions(&chunk), COMPLETE[1..], "{mode:?}");
+            assert_eq!(node.calls("eth_getLogs") - calls, 1 + 3 + 3);
+        }
+        // Whatever else is wrong is still reported as such.
+        node.edit(|state| state.max_range = 2);
+        let source = node.source_of(&events, Finality::Finalized, Verification::Bloom);
+        let error = source.fetch(RANGE).await.unwrap_err();
+        assert!(matches!(error, SourceError::RangeTooLarge(_)), "{error}");
+    }
+
+    #[tokio::test]
+    async fn busy_contracts_are_asked_for_in_different_groups() {
+        let mut events = vec![(Address::ZERO, TOPIC), (CONTRACT, TOPIC)];
+        let others = (1..3).chain(100..117);
+        events.extend(others.map(|n| (Address::repeat_byte(n), TOPIC)));
+        let node = Node::new();
+        let source = node.source_of(&events, Finality::Finalized, Verification::Bloom);
+        let are_together = || {
+            let groups = source.groups();
+            assert!(groups.iter().all(|group| group.len() == 7) && groups.len() == 3);
+            let has_both =
+                |group: &Vec<_>| group.contains(&Address::ZERO) && group.contains(&CONTRACT);
+            groups.iter().any(has_both)
+        };
+        assert!(are_together());
+        source.fetch(RANGE).await.unwrap();
+        assert!(!are_together());
+    }
+
+    #[tokio::test]
+    async fn a_node_that_lacks_a_block_is_noticed_in_each_group() {
+        // Both have logs in blocks 10 and 11, but are asked for separately.
+        let mut events = vec![(Address::ZERO, TOPIC), (CONTRACT, TOPIC)];
+        events.extend((100..119).map(|n| (Address::repeat_byte(n), TOPIC)));
+        let node = Node::new();
+        node.edit(|state| state.max_addresses = 10);
+        let source = node.source_of(&events, Finality::Finalized, Verification::Bloom);
+        let complete = positions(&source.fetch(RANGE).await.unwrap());
+        assert_eq!(
+            complete,
+            [(10, 0), (10, 1), (11, 0), (11, 1), (11, 2), (11, 3)]
+        );
+        node.edit(|state| {
+            state.tamper_logs = |logs| {
+                logs.retain(|log| log.address() != CONTRACT || log.block_number != Some(11));
+            };
+        });
+        assert_eq!(positions(&source.fetch(RANGE).await.unwrap()), complete);
+        let block = BlockRange { from: 11, to: 11 };
+        assert_eq!(
+            positions(&source.fetch(block).await.unwrap()),
+            complete[2..]
+        );
     }
 
     #[tokio::test]

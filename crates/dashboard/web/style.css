@@ -39,6 +39,9 @@ aside.tile { position: sticky; top: 16px; height: calc(100dvh - 32px); padding: 
 #tables a { display: flex; gap: 12px; align-items: baseline; justify-content: space-between; padding: 10px 12px; border: 1px solid transparent; border-radius: 14px; text-decoration: none; transition: background 150ms; }
 #tables a[aria-current] { background: var(--raised); border-color: var(--line); font-weight: 600; }
 #tables a > :first-child { min-width: 0; overflow-wrap: anywhere; }
+#tables small { margin-inline-start: 6px; color: var(--muted); font-size: 12px; font-weight: 400; }
+h1 small { margin-inline-start: 10px; color: var(--muted); font-size: 15px; font-weight: 400; letter-spacing: 0; }
+small:empty { display: none; }
 .rows { color: var(--muted); font-size: 12px; font-weight: 400; white-space: nowrap; }
 
 .page { min-width: 0; }

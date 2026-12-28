@@ -1,9 +1,9 @@
 use std::{net::SocketAddr, path::Path, time::Duration};
 
 use alloy::primitives::Address;
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, bail, ensure};
 use indexer_core::EngineConfig;
-use indexer_evm::{EventConfig, Finality, Verification};
+use indexer_evm::{EventConfig, Finality, Verification, known_tokens};
 use indexer_postgres::SharedConfig;
 use serde::Deserialize;
 use serde_yaml_ng::Value;
@@ -46,7 +46,43 @@ pub enum SourceConfig {
 #[derive(Debug, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub enum ProcessorConfig {
-    EvmEvents { events: Vec<EventSection> },
+    EvmEvents {
+        /// Symbols of well-known tokens, whose transfers to index.
+        #[serde(default)]
+        tokens: Vec<String>,
+        #[serde(default)]
+        events: Vec<EventSection>,
+    },
+}
+
+impl ProcessorConfig {
+    /// All events to index, including the transfers of the tokens.
+    pub fn events(self, chain_id: u64) -> Result<Vec<EventConfig>> {
+        let Self::EvmEvents { tokens, events } = self;
+        let tokens = tokens.iter().map(|symbol| transfers(symbol, chain_id));
+        let events = events.into_iter().map(|event| Ok(event.into()));
+        let events = tokens.chain(events).collect::<Result<Vec<_>>>()?;
+        ensure!(!events.is_empty(), "there is neither a token nor an event");
+        Ok(events)
+    }
+}
+
+fn transfers(symbol: &str, chain_id: u64) -> Result<EventConfig> {
+    let known = known_tokens(chain_id);
+    let Some((symbol, address)) = known.iter().find(|(s, _)| s.eq_ignore_ascii_case(symbol)) else {
+        let known: Vec<_> = known.iter().map(|(symbol, _)| *symbol).collect();
+        bail!(
+            "token {symbol:?} is not known on chain {chain_id}, only [{}]; \
+             give the address of its contract under `events` instead",
+            known.join(", ")
+        );
+    };
+    Ok(EventConfig {
+        table: format!("{}_transfers", symbol.to_lowercase()),
+        contracts: vec![*address],
+        event: "Transfer(address indexed from_address, address indexed to_address, uint256 amount)"
+            .into(),
+    })
 }
 
 #[derive(Debug, Deserialize)]
@@ -300,8 +336,7 @@ mod tests {
             rpc_url, finality, ..
         } = config.source;
         assert_eq!(rpc_url, "https://rpc.example/key: #1");
-        let ProcessorConfig::EvmEvents { events } = config.processor;
-        let events: Vec<EventConfig> = events.into_iter().map(Into::into).collect();
+        let events = config.processor.events(1).unwrap();
         assert_eq!(events[0].contracts.len(), 1);
         assert_eq!(events[1].contracts.len(), 2);
         assert_eq!(EvmEvents::new(&events).unwrap().filters().len(), 3);
@@ -315,6 +350,45 @@ mod tests {
         let section = section.split("\n\n").next().unwrap();
         let section: Vec<_> = section.lines().map(|line| &line[2..]).collect();
         Config::parse(&format!("{rest}{}", section.join("\n")), env).unwrap()
+    }
+
+    /// The events of the example, but with other tokens and events.
+    fn events(tokens: &str, events: &str, chain_id: u64) -> Result<Vec<EventConfig>> {
+        let start = EXAMPLE.find("  tokens:").unwrap();
+        let end = EXAMPLE.find("\nsink:").unwrap();
+        let processor = format!("  tokens: {tokens}\n{events}");
+        let text = format!("{}{processor}{}", &EXAMPLE[..start], &EXAMPLE[end..]);
+        Config::parse(&text, env)?.processor.events(chain_id)
+    }
+
+    #[test]
+    fn tokens_stand_for_their_transfers() {
+        let all = events("[usdc, USDT, wstETH]", "", 1).unwrap();
+        let tables: Vec<_> = all.iter().map(|event| &*event.table).collect();
+        assert_eq!(
+            tables,
+            ["usdc_transfers", "usdt_transfers", "wsteth_transfers"]
+        );
+        assert!(EvmEvents::new(&all).unwrap().contracts()[0].is_token_transfer);
+        // Written out, this is the same stream. It can go on after a change.
+        let written = events(
+            "[]",
+            "  events:\n    - table: usdc_transfers\n      \
+             contract: \"0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48\"\n      \
+             event: Transfer(address indexed from_address, address indexed to_address, uint256 amount)",
+            1,
+        );
+        let fingerprint = |events: &[EventConfig]| EvmEvents::new(events).unwrap().fingerprint();
+        assert_eq!(fingerprint(&all[..1]), fingerprint(&written.unwrap()));
+    }
+
+    #[test]
+    fn only_known_tokens_can_be_given_by_symbol() {
+        let error = |tokens, chain| events(tokens, "", chain).unwrap_err().to_string();
+        assert!(error("[USDC, NOPE]", 1).contains("NOPE"));
+        assert!(error("[USDC, NOPE]", 1).contains("USDT, USDC"));
+        assert!(error("[USDC]", 8453).contains("chain 8453"));
+        assert!(error("[]", 1).contains("neither"));
     }
 
     #[test]

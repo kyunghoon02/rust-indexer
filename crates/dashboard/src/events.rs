@@ -26,6 +26,14 @@ pub struct StoredTable {
     /// PostgreSQL's estimate, once it has analyzed the table. Counting would
     /// read all of it.
     pub rows: Option<i64>,
+    /// For transfers of a single ERC-20 token, if it has a symbol.
+    pub token: Option<TokenName>,
+}
+
+#[derive(Debug, PartialEq, Eq, Serialize)]
+pub struct TokenName {
+    pub symbol: String,
+    pub name: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -131,25 +139,43 @@ impl Database {
     }
 
     pub async fn tables(&self) -> sqlx::Result<Vec<StoredTable>> {
-        let tables = sqlx::query_as::<_, (String, Option<i64>)>(
-            "SELECT table_name, NULLIF(reltuples, -1)::bigint
+        // The indexer creates both when it first runs. Older ones do not know
+        // about contracts.
+        let (has_tables, has_contracts): (bool, bool) = sqlx::query_as(
+            "SELECT to_regclass('_indexer_tables') IS NOT NULL,
+                    to_regclass('_indexer_contracts') IS NOT NULL",
+        )
+        .fetch_one(&self.pool)
+        .await?;
+        if !has_tables {
+            return Ok(vec![]);
+        }
+        let tokens = if has_contracts {
+            "SELECT table_name, min(symbol) AS symbol, min(name) AS name
+             FROM _indexer_contracts JOIN _indexer_tables USING (table_name)
+             WHERE is_token_transfer
+             GROUP BY table_name HAVING count(*) = 1"
+        } else {
+            "SELECT NULL AS table_name, NULL AS symbol, NULL AS name WHERE false"
+        };
+        type Row = (String, Option<i64>, Option<String>, Option<String>);
+        let tables: Vec<Row> = sqlx::query_as(AssertSqlSafe(format!(
+            "SELECT table_name, NULLIF(reltuples, -1)::bigint, symbol, name
              FROM _indexer_tables
              LEFT JOIN pg_class ON pg_class.oid = to_regclass(quote_ident(table_name))
-             ORDER BY 1",
-        )
+             LEFT JOIN ({tokens}) AS tokens USING (table_name)
+             ORDER BY 1"
+        )))
         .fetch_all(&self.pool)
-        .await;
-        match tables {
-            // The indexer has not created its tables yet.
-            Err(sqlx::Error::Database(error)) if error.code().as_deref() == Some("42P01") => {
-                Ok(vec![])
-            }
-            tables => {
-                let tables = tables?.into_iter();
-                let tables = tables.map(|(name, rows)| StoredTable { name, rows });
-                Ok(tables.collect())
-            }
-        }
+        .await?;
+        let tables = tables
+            .into_iter()
+            .map(|(table, rows, symbol, name)| StoredTable {
+                name: table,
+                rows,
+                token: symbol.map(|symbol| TokenName { symbol, name }),
+            });
+        Ok(tables.collect())
     }
 
     /// Events in the last `blocks` stored blocks, or `None` if the indexer has

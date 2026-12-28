@@ -14,7 +14,9 @@ use axum::{
 use serde::Deserialize;
 use tracing::error;
 
-pub use events::{Address, Blocks, Bucket, Column, Database, Event, Events, StoredTable, Token};
+pub use events::{
+    Address, Blocks, Bucket, Column, Database, Event, Events, StoredTable, Token, TokenName,
+};
 
 /// Numbers of blocks to choose from. On Ethereum, they take about 6 hours, a
 /// day and a week.

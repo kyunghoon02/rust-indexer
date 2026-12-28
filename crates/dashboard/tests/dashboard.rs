@@ -13,7 +13,7 @@ use std::{
 
 use futures::future::join_all;
 use indexer_core::{Column, ColumnType, Contract, Description, Table};
-use indexer_dashboard::{Address, Blocks, Database, Events, StoredTable, router};
+use indexer_dashboard::{Address, Blocks, Database, Events, StoredTable, TokenName, router};
 use indexer_postgres::{PostgresSink, PostgresSinkConfig};
 use serde_json::{Value, json};
 use sqlx::{AssertSqlSafe, PgPool, postgres::PgConnectOptions};
@@ -226,13 +226,21 @@ async fn shows_any_event_from_the_start_of_the_indexer() {
 
     let database = database(&url);
     sqlx::query("ANALYZE events").execute(&pool).await.unwrap();
-    let table = |name: &str, rows| StoredTable {
+    let table = |name: &str, rows, token| StoredTable {
         name: name.into(),
         rows,
+        token,
+    };
+    let usdc = TokenName {
+        symbol: "USDC".into(),
+        name: Some("USD Coin".into()),
     };
     assert_eq!(
         database.tables().await.unwrap(),
-        [table("events", Some(1)), table("transfers", None)]
+        [
+            table("events", Some(1), None),
+            table("transfers", None, Some(usdc))
+        ]
     );
     assert!(database.events("other", 1_800).await.unwrap().is_none());
 
@@ -310,8 +318,18 @@ async fn amounts_need_a_single_token_with_known_decimals() {
         decimals("UPDATE _indexer_contracts SET decimals = 6").await,
         None
     );
+    let tokens = async || {
+        let tables = database(&url).tables().await.unwrap();
+        assert_eq!(tables.len(), 2);
+        tables
+            .into_iter()
+            .filter(|table| table.token.is_some())
+            .count()
+    };
+    assert_eq!(tokens().await, 0, "named after one of two tokens");
     // As an older indexer left it.
     assert_eq!(decimals("DROP TABLE _indexer_contracts").await, None);
+    assert_eq!(tokens().await, 0);
     drop_database(&url).await;
 }
 
@@ -346,7 +364,10 @@ async fn is_empty_until_blocks_are_stored() {
         request("/api/tables").await,
         (
             200,
-            json!([{"name": "events", "rows": null}, {"name": "transfers", "rows": null}])
+            json!([
+                {"name": "events", "rows": null, "token": null},
+                {"name": "transfers", "rows": null, "token": {"symbol": "USDC", "name": "USD Coin"}},
+            ])
         )
     );
     let (status, body) = request(events).await;
