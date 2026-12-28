@@ -28,6 +28,9 @@ pub struct StoredTable {
     pub rows: Option<i64>,
     /// For transfers of a single ERC-20 token, if it has a symbol.
     pub token: Option<TokenName>,
+    /// Seconds since the indexer last stored a block, if it has. Not a time, as
+    /// the clock of the browser may be wrong. Unlike the events, never cached.
+    pub saved_ago: Option<i64>,
 }
 
 #[derive(Debug, PartialEq, Eq, Serialize)]
@@ -158,10 +161,18 @@ impl Database {
         } else {
             "SELECT NULL AS table_name, NULL AS symbol, NULL AS name WHERE false"
         };
-        type Row = (String, Option<i64>, Option<String>, Option<String>);
+        type Row = (
+            String,
+            Option<i64>,
+            Option<String>,
+            Option<String>,
+            Option<i64>,
+        );
         let tables: Vec<Row> = sqlx::query_as(AssertSqlSafe(format!(
-            "SELECT table_name, NULLIF(reltuples, -1)::bigint, symbol, name
-             FROM _indexer_tables
+            "SELECT table_name, NULLIF(reltuples, -1)::bigint, symbol, name,
+                    CASE WHEN block_number IS NOT NULL
+                         THEN GREATEST(extract(epoch FROM now() - updated_at), 0)::bigint END
+             FROM _indexer_tables JOIN _indexer_streams USING (stream)
              LEFT JOIN pg_class ON pg_class.oid = to_regclass(quote_ident(table_name))
              LEFT JOIN ({tokens}) AS tokens USING (table_name)
              ORDER BY 1"
@@ -170,10 +181,11 @@ impl Database {
         .await?;
         let tables = tables
             .into_iter()
-            .map(|(table, rows, symbol, name)| StoredTable {
+            .map(|(table, rows, symbol, name, saved_ago)| StoredTable {
                 name: table,
                 rows,
                 token: symbol.map(|symbol| TokenName { symbol, name }),
+                saved_ago,
             });
         Ok(tables.collect())
     }
