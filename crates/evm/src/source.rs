@@ -5,13 +5,13 @@ use std::{
 };
 
 use alloy::{
-    consensus::proofs::calculate_receipt_root,
+    consensus::{TxType, proofs::calculate_receipt_root},
     eips::{BlockId, BlockNumberOrTag},
-    primitives::{Address, B256, Bloom},
+    primitives::{Address, B256, Bloom, U64},
     providers::{DynProvider, Provider, ProviderBuilder},
     rpc::{
         client::BatchRequest,
-        types::{Block, Filter, Header, Log},
+        types::{Block, Filter, Header, Log, TransactionReceipt},
     },
     transports::http::reqwest::Url,
 };
@@ -19,6 +19,8 @@ use async_trait::async_trait;
 use futures::future::try_join_all;
 use indexer_core::{BlockHash, BlockRange, BlockRef, Chunk, Heads, Source, SourceError};
 use metrics::counter;
+use serde::Deserialize;
+use serde_json::value::RawValue;
 use tracing::{debug, warn};
 
 use crate::{
@@ -395,13 +397,60 @@ impl EvmSource {
         Ok(())
     }
 
+    /// Some chains have transactions of their own, and only they know how their
+    /// receipts are hashed. The bloom filter still covers every log.
+    fn logs_from_foreign_receipts(
+        &self,
+        header: &Header,
+        receipts: &str,
+        error: serde_json::Error,
+    ) -> Result<Vec<Log>, SourceError> {
+        #[derive(Deserialize)]
+        struct Receipt {
+            #[serde(rename = "type")]
+            kind: Option<U64>,
+            logs: Vec<Log>,
+        }
+        let number = header.number;
+        let broken = |error| inconsistent(format!("receipts of block {number}: {error}"));
+        let receipts: Vec<Receipt> = serde_json::from_str(receipts).map_err(broken)?;
+        let is_foreign = |receipt: &Receipt| {
+            let kind = receipt.kind.map(TxType::try_from);
+            kind.is_some_and(|kind| kind.is_err())
+        };
+        if !receipts.iter().any(is_foreign) {
+            return Err(broken(error));
+        }
+        if self.config.verification == Verification::Receipts {
+            return Err(SourceError::Fatal(format!(
+                "the receipts of block {number} have a format of this chain, which \
+                 `verify: receipts` cannot check; use `verify: bloom`"
+            )));
+        }
+        let logs: Vec<Log> = receipts
+            .into_iter()
+            .flat_map(|receipt| receipt.logs)
+            .collect();
+        let mut bloom = Bloom::ZERO;
+        for log in &logs {
+            bloom.accrue_log(&log.inner);
+        }
+        if bloom != header.logs_bloom {
+            return Err(inconsistent(format!(
+                "receipts of block {number} do not match its bloom filter"
+            )));
+        }
+        Ok(logs)
+    }
+
     /// Reads the matching logs of one block from its receipts, after proving
     /// that the receipts are complete.
     async fn logs_from_receipts(&self, header: &Header) -> Result<Vec<Log>, SourceError> {
         let number = header.number;
         let find = |provider: DynProvider| async move {
             let block = BlockId::hash(header.hash);
-            let found = provider.get_block_receipts(block).await?;
+            let method = "eth_getBlockReceipts".into();
+            let found: Option<Box<RawValue>> = provider.raw_request(method, (block,)).await?;
             found.ok_or_else(|| Failure::Missing(format!("receipts of block {number}")))
         };
         let receipts = self
@@ -415,20 +464,24 @@ impl EvmSource {
                 transient => transient,
             })?;
 
-        let hashed: Vec<_> = receipts
-            .iter()
-            .map(|receipt| receipt.inner.clone().into_primitives_receipt())
-            .collect();
-        if calculate_receipt_root(&hashed) != header.receipts_root {
-            return Err(inconsistent(format!(
-                "receipts of block {number} do not match its receipts root"
-            )));
-        }
-
-        let logs: Vec<Log> = receipts
-            .into_iter()
-            .flat_map(|receipt| receipt.inner.into_logs())
-            .collect();
+        let logs = match serde_json::from_str::<Vec<TransactionReceipt>>(receipts.get()) {
+            Ok(receipts) => {
+                let hashed: Vec<_> = receipts
+                    .iter()
+                    .map(|receipt| receipt.inner.clone().into_primitives_receipt())
+                    .collect();
+                if calculate_receipt_root(&hashed) != header.receipts_root {
+                    return Err(inconsistent(format!(
+                        "receipts of block {number} do not match its receipts root"
+                    )));
+                }
+                receipts
+                    .into_iter()
+                    .flat_map(|receipt| receipt.inner.into_logs())
+                    .collect()
+            }
+            Err(error) => self.logs_from_foreign_receipts(header, receipts.get(), error)?,
+        };
         // The root covers contents and order but not these annotations.
         for (index, log) in logs.iter().enumerate() {
             if log.block_hash != Some(header.hash)
@@ -587,7 +640,6 @@ mod tests {
         rpc::{
             client::RpcClient,
             json_rpc::{RequestPacket, ResponsePacket},
-            types::TransactionReceipt,
         },
         transports::{TransportError, TransportErrorKind, TransportFut},
     };
@@ -629,6 +681,8 @@ mod tests {
         denied: bool,
         /// Answers every call with an error of its own.
         broken: bool,
+        /// Applied to the first receipt of every `eth_getBlockReceipts` response.
+        tamper_receipt: fn(&mut serde_json::Map<String, Value>),
         /// What `CONTRACT` returns for a function, or why it does not.
         contract: fn(&str) -> Result<&'static str, &'static str>,
     }
@@ -705,6 +759,7 @@ mod tests {
                 finalized: Some(12),
                 denied: false,
                 broken: false,
+                tamper_receipt: |_| {},
                 contract: |_| Err("execution reverted"),
             })))
         }
@@ -821,7 +876,11 @@ mod tests {
                     if let Some(receipts) = &mut receipts {
                         (state.tamper_receipts)(receipts);
                     }
-                    json!(receipts)
+                    let mut receipts = json!(receipts);
+                    if let Some(first) = receipts.get_mut(0).and_then(Value::as_object_mut) {
+                        (state.tamper_receipt)(first);
+                    }
+                    receipts
                 }
                 "eth_call" => {
                     assert_eq!(params[0]["to"], json!(CONTRACT));
@@ -1382,6 +1441,55 @@ mod tests {
         assert_eq!(fetch(Verification::None).await, [(10, 1)]);
         assert_eq!(fetch(Verification::Bloom).await, COMPLETE);
         assert_eq!(fetch(Verification::Receipts).await, COMPLETE);
+    }
+
+    #[tokio::test]
+    async fn receipts_of_other_chains_are_checked_with_the_bloom_filter() {
+        let node = Node::new();
+        node.edit(|state| {
+            state.tamper_receipt = |receipt| {
+                receipt.insert("type".into(), json!("0x7e"));
+            };
+            state.tamper_logs = Vec::clear;
+        });
+        let source = node.source(Finality::Finalized, Verification::Bloom);
+        let chunk = source.fetch(RANGE).await.unwrap();
+        assert_eq!(positions(&chunk), COMPLETE);
+        let block = BlockRange { from: 11, to: 11 };
+        node.edit(|state| {
+            state.tamper_receipts = |receipts| {
+                for receipt in receipts {
+                    let ReceiptEnvelope::Eip1559(inner) = &mut receipt.inner else {
+                        unreachable!()
+                    };
+                    inner.receipt.logs.clear();
+                }
+            };
+        });
+        let error = source.fetch(block).await.unwrap_err();
+        assert!(matches!(error, SourceError::Transient(_)), "{error}");
+        assert!(error.to_string().contains("bloom filter"), "{error}");
+
+        let source = node.source(Finality::Finalized, Verification::Receipts);
+        let error = source.fetch(block).await.unwrap_err();
+        assert!(matches!(error, SourceError::Fatal(_)), "{error}");
+    }
+
+    #[tokio::test]
+    async fn broken_receipts_are_not_taken_for_those_of_another_chain() {
+        let node = Node::new();
+        node.edit(|state| {
+            state.tamper_logs = Vec::clear;
+            state.tamper_receipt = |receipt| {
+                receipt.remove("gasUsed").unwrap();
+            };
+        });
+        for mode in [Verification::Bloom, Verification::Receipts] {
+            let source = node.source(Finality::Finalized, mode);
+            let error = source.fetch(RANGE).await.unwrap_err();
+            assert!(matches!(error, SourceError::Transient(_)), "{error}");
+            assert!(error.to_string().contains("gasUsed"), "{error}");
+        }
     }
 
     #[tokio::test]
